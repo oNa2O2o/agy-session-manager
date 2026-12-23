@@ -1,7 +1,6 @@
 {
-  "name": "ag-session-manager",
+  "name": "agy-session-manager",
   "version": "0.2.0",
-  "private": true,
   "type": "module",
   "description": "Pi-Web style session sidebar for Antigravity Desktop (virtual folders, pins, archive, date sort, default workspace routing & native new-project support)",
   "scripts": {
