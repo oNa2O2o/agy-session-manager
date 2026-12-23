@@ -338,30 +338,30 @@ export function sidebar(root, css, opt) {
     } else {
       toolbar.append(el('span', 'toolbar-label', p.listMode === 'recent' ? '按日期排序' : '会话'));
       if (armorState !== null && opt.toggleArmor) {
-        const armorBtn = btn(
-          armorState ? '破甲已开启（点击关闭恢复高速）' : '破甲已关闭 · 高速直通（点击开启破甲）',
-          async () => {
-            if (armorBusy) return;
-            armorBusy = true;
-            renderChrome();
-            try {
-              const next = await opt.toggleArmor(!armorState);
-              if (typeof next === 'boolean') {
-                armorState = next;
-                tip(next ? '已开启破甲模式' : '已关闭破甲（高速直通）');
-              } else {
-                tip('破甲代理未响应');
-              }
-            } finally {
-              armorBusy = false;
-              controlsSig = '';
-              renderChrome();
-            }
-          },
-          'ico' + (armorState ? ' armor-on' : ''),
-          'shield'
-        );
+        const armorBtn = el('button', 'armor-pill' + (armorState ? ' armor-on' : ''));
+        armorBtn.type = 'button';
+        armorBtn.title = armorState ? '破甲已开启（点击关闭恢复高速）' : '破甲已关闭 · 高速直通（点击开启破甲）';
+        armorBtn.setAttribute('aria-label', armorBtn.title);
         armorBtn.setAttribute('aria-pressed', String(armorState));
+        armorBtn.append(icon('shield'), el('span', '', armorState ? '破甲 开' : '破甲 关'));
+        armorBtn.onclick = async () => {
+          if (armorBusy) return;
+          armorBusy = true;
+          renderChrome();
+          try {
+            const next = await opt.toggleArmor(!armorState);
+            if (typeof next === 'boolean') {
+              armorState = next;
+              tip(next ? '已开启破甲模式' : '已关闭破甲（高速直通）');
+            } else {
+              tip('破甲代理未响应');
+            }
+          } finally {
+            armorBusy = false;
+            controlsSig = '';
+            renderChrome();
+          }
+        };
         toolbar.append(armorBtn);
       }
       if (opt.newInProject) {

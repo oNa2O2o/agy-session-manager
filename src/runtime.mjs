@@ -64,22 +64,41 @@ export function runtime(command, css) {
   let lastMinute = Math.floor(Date.now() / 60000);
   const prevInert = originList.inert;
   const origInsertBefore = Node.prototype.insertBefore;
+  const origElemRemove = Element.prototype.remove;
   let insertGuardInstalled = false;
 
-  // Guard ACV community-nav syncMount 60fps insertBefore crash when host DOM wraps the anchor
+  // Guard duplicate ACV community-nav controllers fighting at 60fps (remove + insertBefore ping-pong)
+  const isAcvCommNode = el =>
+    Boolean(
+      el &&
+        (el.id === 'ag-sidebar-community-btn' ||
+          el.id === 'ag-sidebar-community-nav-btn' ||
+          el.getAttribute?.('data-ag-sidebar-community-row') === 'true' ||
+          el.getAttribute?.('data-ag-sidebar-community') === 'true')
+    );
+
   const installInsertGuard = () => {
     if (smoke || insertGuardInstalled) return;
     insertGuardInstalled = true;
+    Element.prototype.remove = function guardedRemove() {
+      if (isAcvCommNode(this)) {
+        const count =
+          this.getAttribute?.('data-ag-sidebar-community-row') === 'true'
+            ? document.querySelectorAll('[data-ag-sidebar-community-row="true"]').length
+            : document.querySelectorAll('#ag-sidebar-community-btn, [data-ag-sidebar-community="true"]').length;
+        if (count <= 1) return;
+      }
+      return origElemRemove.call(this);
+    };
     Node.prototype.insertBefore = function guardedInsertBefore(newNode, refNode) {
-      if (
-        refNode &&
-        refNode.parentNode !== this &&
-        newNode &&
-        (newNode.id === 'ag-sidebar-community-nav-btn' ||
-          newNode.getAttribute?.('data-ag-sidebar-community-row') === 'true' ||
-          newNode.getAttribute?.('data-ag-sidebar-community') === 'true')
-      ) {
-        return this.appendChild(newNode);
+      if (isAcvCommNode(newNode)) {
+        const existing = this.querySelector?.('#ag-sidebar-community-btn, [data-ag-sidebar-community-row="true"]');
+        if (existing && existing !== newNode && existing.parentNode === this) return newNode;
+        if (refNode && refNode.parentNode !== this) {
+          if (newNode.parentNode === this) return newNode;
+          const anchorRef = this.querySelector?.('#sidebar-plugin-nav-items');
+          return origInsertBefore.call(this, newNode, anchorRef && anchorRef.parentNode === this ? anchorRef : null);
+        }
       }
       return origInsertBefore.call(this, newNode, refNode);
     };
@@ -229,8 +248,9 @@ export function runtime(command, css) {
     clearInterval(timer);
     clearTimeout(queued);
     document.removeEventListener('click', interceptTopNew, true);
-    if (insertGuardInstalled && Node.prototype.insertBefore !== origInsertBefore) {
-      Node.prototype.insertBefore = origInsertBefore;
+    if (insertGuardInstalled) {
+      if (Node.prototype.insertBefore !== origInsertBefore) Node.prototype.insertBefore = origInsertBefore;
+      if (Element.prototype.remove !== origElemRemove) Element.prototype.remove = origElemRemove;
       insertGuardInstalled = false;
     }
     originList.inert = prevInert;

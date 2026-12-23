@@ -14,8 +14,11 @@ svg{width:14px;height:14px;flex:none;pointer-events:none}
 .ico{justify-content:center;flex:none;width:24px;height:24px;padding:0;color:var(--dim);border-radius:6px}
 .ico:hover{color:var(--text);background:var(--hover)}
 .ico.on{background:var(--hover);color:var(--text)}
-.ico.armor-on{color:var(--warn);background:#f3b8581f}
-.ico.armor-on:hover{color:var(--warn);background:#f3b85830}
+.armor-pill{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:500;flex:none;color:var(--muted);border:1px solid var(--line);background:var(--hover);white-space:nowrap}
+.armor-pill:hover{color:var(--text);border-color:var(--muted)}
+.armor-pill svg{width:12px;height:12px}
+.armor-pill.armor-on{color:var(--warn);border-color:#f3b85866;background:#f3b8581f}
+.armor-pill.armor-on:hover{color:var(--warn);background:#f3b85830}
 .toolbar{gap:2px;padding:2px 6px 4px;height:30px;flex:none;border-bottom:1px solid var(--line)}
 .toolbar-label{flex:1;padding-left:6px;font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bar{margin:6px 8px 4px;color:var(--muted);background:var(--hover);border:1px solid var(--line);border-radius:7px;padding:0 4px 0 8px;gap:4px;flex:none}
