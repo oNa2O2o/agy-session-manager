@@ -64,12 +64,49 @@ export function runtime(command, css) {
   let lastMinute = Math.floor(Date.now() / 60000);
   const prevInert = originList.inert;
 
+  const healDraftCollision = (h, targetProjectId = null) => {
+    if (smoke || closed || typeof h.store?.dispatch !== 'function') return false;
+    try {
+      const st = h.store.getState();
+      const drafts = st.sidePanelV2?.draftCascadeIds || st.sidePanel?.draftCascadeIds;
+      if (!drafts || typeof drafts !== 'object') return false;
+      const errMsg = String(st.homeStartError?.error?.message || '');
+      const match = /Conversation with ID ([a-f0-9-]{8,}) already exists/i.exec(errMsg);
+      if (match) {
+        const stuckId = match[1];
+        for (const [key, cid] of Object.entries(drafts)) {
+          if (cid !== stuckId) continue;
+          const nextCascadeId = typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : 'draft-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+          h.store.dispatch({
+            type: 'sidePanelV2/rotateDraftCascadeId',
+            payload: { projectId: key === '__home__' ? undefined : key, expectedCascadeId: stuckId, nextCascadeId },
+          });
+          h.store.dispatch({ type: 'homeStartError/homeStartErrorCleared' });
+          return true;
+        }
+      }
+      if (targetProjectId) {
+        const curDraft = drafts[targetProjectId];
+        if (curDraft && Object.hasOwn(st.trajectorySummaries?.summaries || {}, curDraft)) {
+          const nextCascadeId = typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : 'draft-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+          h.store.dispatch({
+            type: 'sidePanelV2/rotateDraftCascadeId',
+            payload: { projectId: targetProjectId, expectedCascadeId: curDraft, nextCascadeId },
+          });
+          return true;
+        }
+      }
+    } catch {}
+    return false;
+  };
+
   const newInProject = projectId => {
     if (smoke || closed) return;
     pendingFolder = null;
     try {
       const h = hostContext(node);
       const target = projectId || h.data.defaultProjectId;
+      healDraftCollision(h, target);
       if (typeof h.startNewInProject === 'function' && target) {
         h.startNewInProject(target);
       } else {
@@ -86,6 +123,7 @@ export function runtime(command, css) {
     try {
       const h = hostContext(node);
       const target = projectId || h.data.defaultProjectId;
+      healDraftCollision(h, target);
       pendingFolder = {
         folderId,
         projectId: target,
@@ -115,6 +153,7 @@ export function runtime(command, css) {
         ev.stopPropagation();
         ev.stopImmediatePropagation();
         pendingFolder = null;
+        healDraftCollision(h, h.data.defaultProjectId);
         h.startNewInProject(h.data.defaultProjectId);
         schedule();
       }
@@ -164,6 +203,7 @@ export function runtime(command, css) {
     try {
       const h = hostContext(node);
       if (h.list !== originList || h.store !== start.store) return exit();
+      healDraftCollision(h);
       if (pendingFolder) {
         if (Date.now() - pendingFolder.since > 10 * 60 * 1000) {
           pendingFolder = null;
