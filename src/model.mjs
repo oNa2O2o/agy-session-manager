@@ -1,0 +1,799 @@
+export const statusNames = { waiting: '等待输入', running: '运行中', error: '异常', unread: '未读', unknown: '状态未知', idle: '空闲' };
+export const busy = row => row.status === 'waiting' || row.status === 'running';
+export const GROUP_LIMIT = 6;
+export const FOLDER_LIMIT = 6;
+export const PINNED_LIMIT = 8;
+export const SHOW_MORE_STEP = 20;
+export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function initial() {
+  return {
+    v: 2,
+    revision: 0,
+    listMode: 'project',
+    sessions: {},
+    projects: {},
+    projectOrder: [],
+    projectNames: {},
+    folders: {},
+    folderOf: {},
+    projectOf: {},
+    sessionRanks: {},
+    fold: {},
+  };
+}
+
+export function decode(raw) {
+  if (raw === null || raw === undefined) return initial();
+  const p = JSON.parse(raw);
+  if (!p || typeof p !== 'object' || Array.isArray(p)) throw Error('配置格式异常');
+  if (p.v === 1) return migrateV1(p);
+  if (
+    p.v !== 2 ||
+    (p.listMode !== 'project' && p.listMode !== 'recent') ||
+    !Number.isSafeInteger(p.revision) ||
+    !Array.isArray(p.projectOrder) ||
+    !p.projectOrder.every(k => typeof k === 'string') ||
+    ['sessions', 'projects', 'projectNames', 'folders', 'folderOf', 'sessionRanks', 'fold'].some(
+      k => !p[k] || typeof p[k] !== 'object' || Array.isArray(p[k])
+    )
+  ) {
+    throw Error('配置格式不匹配，保留原数据');
+  }
+  if (!p.projectOf || typeof p.projectOf !== 'object' || Array.isArray(p.projectOf)) p.projectOf = {};
+  return p;
+}
+
+function migrateV1(old) {
+  const next = initial();
+  next.listMode = old.mode === 'date' ? 'recent' : 'project';
+  next.revision = Number.isSafeInteger(old.revision) ? old.revision + 1 : 1;
+  if (old.flags && typeof old.flags === 'object') {
+    for (const [id, f] of Object.entries(old.flags)) {
+      if (!/^[a-z0-9-]{1,128}$/i.test(id) || !f || typeof f !== 'object') continue;
+      const entry = {};
+      if (Number.isFinite(f.pin)) entry.pinnedAt = f.pin;
+      if (Number.isFinite(f.archived)) entry.archivedAt = f.archived;
+      if (Number.isFinite(f.at)) entry.archivedUpdated = f.at;
+      if (typeof f.alias === 'string' && f.alias.trim()) entry.alias = f.alias.trim().slice(0, 140);
+      if (Number.isFinite(f.read)) entry.readAt = f.read;
+      if (f.unread === true) entry.unread = true;
+      if (Object.keys(entry).length) next.sessions[id] = entry;
+    }
+  }
+  if (old.names && typeof old.names === 'object') {
+    for (const [k, v] of Object.entries(old.names)) {
+      if (k.startsWith('workspace:') && typeof v === 'string' && v.trim()) {
+        next.projectNames[k.slice(10)] = v.trim().slice(0, 80);
+      }
+    }
+  }
+  if (old.stars && typeof old.stars === 'object') {
+    for (const [k, v] of Object.entries(old.stars)) {
+      if (k.startsWith('workspace:') && v) next.projects[k.slice(10)] = { pinnedAt: Date.now() };
+    }
+  }
+  return next;
+}
+
+export function cleanName(value, max = 80) {
+  return String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim().slice(0, max);
+}
+
+export function folderOfSession(p, id) {
+  const fid = p.folderOf && Object.hasOwn(p.folderOf, id) ? p.folderOf[id] : undefined;
+  return fid && p.folders && Object.hasOwn(p.folders, fid) ? fid : undefined;
+}
+
+export function projectFolders(p, projectId, includeArchived = false) {
+  const list = [];
+  for (const [id, f] of Object.entries(p.folders || {})) {
+    if (!f || f.projectId !== projectId) continue;
+    if (!includeArchived && f.archivedAt !== undefined) continue;
+    list.push({ id, ...f });
+  }
+  return list.sort((a, b) => (b.rank ?? b.createdAt ?? 0) - (a.rank ?? a.createdAt ?? 0) || b.createdAt - a.createdAt);
+}
+
+export function sessionSortKey(p, row) {
+  const rank = p.sessionRanks && Object.hasOwn(p.sessionRanks, row.id) ? p.sessionRanks[row.id] : undefined;
+  return typeof rank === 'number' && Number.isFinite(rank) ? rank : row.updated || row.created || 0;
+}
+
+export function folderSortKey(p, folder, members) {
+  let latest = 0;
+  for (const m of members) {
+    const t = m.updated || m.created || 0;
+    if (t > latest) latest = t;
+  }
+  let base = Number.isFinite(folder.createdAt) ? folder.createdAt : 0;
+  for (const m of members) {
+    const k = sessionSortKey(p, m);
+    if (k > base) base = k;
+  }
+  if (typeof folder.rank === 'number' && Number.isFinite(folder.rank)) {
+    const rankedAt = typeof folder.rankedAt === 'number' ? folder.rankedAt : 0;
+    if (latest > rankedAt && latest > folder.rank) return latest;
+    return folder.rank;
+  }
+  return base;
+}
+
+export function isGroupExpanded(p, projectId, isCurrentOrDefault) {
+  const k = 'group:' + projectId;
+  if (Object.hasOwn(p.fold, k)) return !p.fold[k];
+  return Boolean(isCurrentOrDefault || p.projects[projectId]?.pinnedAt);
+}
+
+export function isFolderExpanded(p, folderId) {
+  const k = 'folder:' + folderId;
+  return Object.hasOwn(p.fold, k) ? !p.fold[k] : false;
+}
+
+function unarchiveFoldersOf(p, ids) {
+  for (const id of ids) {
+    const fid = folderOfSession(p, id);
+    if (fid && p.folders[fid]?.archivedAt !== undefined) delete p.folders[fid].archivedAt;
+  }
+}
+
+function cleanSessionEntry(p, id, entry) {
+  if (!Object.keys(entry).length) delete p.sessions[id];
+  else p.sessions[id] = entry;
+}
+
+export function snapshotSessions(p, ids) {
+  return [...new Set(ids)].map(id => {
+    const s = p.sessions[id];
+    return {
+      id,
+      pinnedAt: s?.pinnedAt ?? null,
+      archivedAt: s?.archivedAt ?? null,
+      archivedUpdated: s?.archivedUpdated ?? null,
+      unread: s?.unread ?? null,
+    };
+  });
+}
+
+export function action(p, a) {
+  const now = a.now ?? Date.now();
+  const row = a.row;
+  if (row && !/^[a-z0-9-]{1,128}$/i.test(row.id)) throw Error('无效会话');
+  const getS = id => ({ ...(p.sessions[id] || {}) });
+  if (!p.projectOf) p.projectOf = {};
+
+  switch (a.kind) {
+    case 'list-mode':
+      if (a.value === 'project' || a.value === 'recent') p.listMode = a.value;
+      break;
+    case 'fold': {
+      const currentClosed = Object.hasOwn(p.fold, a.key) ? Boolean(p.fold[a.key]) : Boolean(a.defaultClosed);
+      p.fold[a.key] = !currentClosed;
+      break;
+    }
+    case 'set-fold':
+      p.fold[a.key] = Boolean(a.closed);
+      break;
+    case 'set-all-groups':
+      for (const id of a.projectIds || []) p.fold['group:' + id] = Boolean(a.closed);
+      if (a.keepOpenId) p.fold['group:' + a.keepOpenId] = false;
+      break;
+    case 'record-projects': {
+      const missing = (a.keys || []).filter(k => typeof k === 'string' && !p.projectOrder.includes(k));
+      if (!missing.length) return false;
+      p.projectOrder = [...missing, ...p.projectOrder];
+      break;
+    }
+    case 'pin-project': {
+      const id = a.projectId;
+      const wasPinned = Boolean(p.projects[id]?.pinnedAt);
+      if (wasPinned) delete p.projects[id];
+      else p.projects[id] = { pinnedAt: now };
+      if (p.projectOrder.length) {
+        const list = p.projectOrder.filter(k => k !== id);
+        let idx = 0;
+        if (!wasPinned) {
+          list.forEach((k, i) => {
+            if (p.projects[k]?.pinnedAt) idx = i + 1;
+          });
+        } else {
+          idx = list.findIndex(k => !p.projects[k]?.pinnedAt);
+          if (idx < 0) idx = list.length;
+        }
+        list.splice(idx, 0, id);
+        p.projectOrder = list;
+      }
+      break;
+    }
+    case 'move-project': {
+      const { projectId, anchorId, after } = a;
+      if (!projectId || !anchorId || projectId === anchorId) return false;
+      if (Boolean(p.projects[projectId]?.pinnedAt) !== Boolean(p.projects[anchorId]?.pinnedAt)) return false;
+      const list = p.projectOrder.filter(k => k !== projectId);
+      if (!list.includes(anchorId)) list.unshift(anchorId);
+      const idx = list.indexOf(anchorId);
+      list.splice(after ? idx + 1 : idx, 0, projectId);
+      p.projectOrder = list;
+      break;
+    }
+    case 'rename-project': {
+      const name = cleanName(a.value, 80);
+      if (!name || name === a.defaultName) delete p.projectNames[a.projectId];
+      else p.projectNames[a.projectId] = name;
+      break;
+    }
+    case 'rename-session': {
+      const s = getS(row.id);
+      const name = cleanName(a.value, 140);
+      if (!name || name === row.title) delete s.alias;
+      else s.alias = name;
+      cleanSessionEntry(p, row.id, s);
+      break;
+    }
+    case 'pin': {
+      const s = getS(row.id);
+      if (s.pinnedAt) delete s.pinnedAt;
+      else {
+        s.pinnedAt = now;
+        delete s.archivedAt;
+        delete s.archivedUpdated;
+        unarchiveFoldersOf(p, [row.id]);
+      }
+      cleanSessionEntry(p, row.id, s);
+      break;
+    }
+    case 'archive': {
+      const rows = a.rows || [row];
+      for (const r of rows) {
+        if (busy(r) || r.status === 'unknown') throw Error('运行中或状态未知的会话不能归档');
+      }
+      for (const r of rows) {
+        const s = getS(r.id);
+        s.archivedAt = now;
+        s.archivedUpdated = r.updated;
+        delete s.pinnedAt;
+        delete s.unread;
+        s.readAt = Math.max(s.readAt || 0, r.updated || 0);
+        cleanSessionEntry(p, r.id, s);
+      }
+      break;
+    }
+    case 'unarchive': {
+      const ids = a.ids || [row.id];
+      for (const id of ids) {
+        const s = getS(id);
+        delete s.archivedAt;
+        delete s.archivedUpdated;
+        cleanSessionEntry(p, id, s);
+      }
+      unarchiveFoldersOf(p, ids);
+      break;
+    }
+    case 'restore-snapshot': {
+      for (const item of a.snapshot || []) {
+        const s = getS(item.id);
+        if (item.pinnedAt === null) delete s.pinnedAt;
+        else s.pinnedAt = item.pinnedAt;
+        if (item.archivedAt === null) delete s.archivedAt;
+        else s.archivedAt = item.archivedAt;
+        if (item.archivedUpdated === null) delete s.archivedUpdated;
+        else s.archivedUpdated = item.archivedUpdated;
+        if (item.unread === null) delete s.unread;
+        else s.unread = item.unread;
+        cleanSessionEntry(p, item.id, s);
+      }
+      unarchiveFoldersOf(p, (a.snapshot || []).filter(x => x.archivedAt === null).map(x => x.id));
+      if (a.folderId && p.folders[a.folderId]) delete p.folders[a.folderId].archivedAt;
+      break;
+    }
+    case 'read': {
+      const s = getS(row.id);
+      s.readAt = Math.max(s.readAt || 0, row.updated || now);
+      delete s.unread;
+      cleanSessionEntry(p, row.id, s);
+      break;
+    }
+    case 'unread': {
+      const s = getS(row.id);
+      s.unread = true;
+      cleanSessionEntry(p, row.id, s);
+      break;
+    }
+    case 'create-folder': {
+      const id = a.id;
+      const name = cleanName(a.name || '新分组', 80) || '新分组';
+      if (!id || !a.projectId) throw Error('无效分组参数');
+      p.folders[id] = { projectId: a.projectId, name, createdAt: now };
+      p.fold['group:' + a.projectId] = false;
+      p.fold['folder:' + id] = false;
+      for (const sid of a.ids || []) {
+        p.folderOf[sid] = id;
+        delete p.sessionRanks[sid];
+      }
+      break;
+    }
+    case 'rename-folder': {
+      const f = p.folders[a.folderId];
+      if (!f) return false;
+      const name = cleanName(a.value, 80);
+      if (!name || name === f.name) return false;
+      f.name = name;
+      break;
+    }
+    case 'delete-folder': {
+      if (!p.folders[a.folderId]) return false;
+      const pid = p.folders[a.folderId].projectId;
+      delete p.folders[a.folderId];
+      delete p.fold['folder:' + a.folderId];
+      for (const [sid, fid] of Object.entries(p.folderOf)) {
+        if (fid === a.folderId) {
+          delete p.folderOf[sid];
+          if (pid) p.projectOf[sid] = pid;
+        }
+      }
+      break;
+    }
+    case 'archive-folder': {
+      const f = p.folders[a.folderId];
+      if (!f) return false;
+      const rows = a.rows || [];
+      for (const r of rows) {
+        if (busy(r) || r.status === 'unknown') continue;
+        const s = getS(r.id);
+        s.archivedAt = now;
+        s.archivedUpdated = r.updated;
+        delete s.pinnedAt;
+        delete s.unread;
+        s.readAt = Math.max(s.readAt || 0, r.updated || 0);
+        cleanSessionEntry(p, r.id, s);
+      }
+      f.archivedAt = now;
+      break;
+    }
+    case 'move-to-folder': {
+      const fid = a.folderId;
+      if (fid !== null && !p.folders[fid]) throw Error('分组不存在');
+      const targetProjectId = fid ? p.folders[fid].projectId : a.projectId || null;
+      let changed = false;
+      for (const sid of a.ids || []) {
+        if (fid === null) {
+          if (Object.hasOwn(p.folderOf, sid)) {
+            delete p.folderOf[sid];
+            changed = true;
+          }
+          if (targetProjectId && p.projectOf[sid] !== targetProjectId) {
+            p.projectOf[sid] = targetProjectId;
+            changed = true;
+          }
+        } else {
+          if (p.folderOf[sid] !== fid) {
+            p.folderOf[sid] = fid;
+            changed = true;
+          }
+          if (targetProjectId) p.projectOf[sid] = targetProjectId;
+        }
+        delete p.sessionRanks[sid];
+      }
+      if (fid !== null && a.expand) p.fold['folder:' + fid] = false;
+      if (!changed) return false;
+      break;
+    }
+    case 'place-sessions': {
+      const fid = a.folderId;
+      if (fid !== null && !p.folders[fid]) throw Error('分组不存在');
+      const targetProjectId = fid ? p.folders[fid].projectId : a.projectId || null;
+      for (const sid of a.ids || []) {
+        if (fid === null) delete p.folderOf[sid];
+        else p.folderOf[sid] = fid;
+        if (targetProjectId) p.projectOf[sid] = targetProjectId;
+      }
+      if (Array.isArray(a.ranks)) {
+        (a.ids || []).forEach((sid, i) => {
+          if (Number.isFinite(a.ranks[i])) p.sessionRanks[sid] = a.ranks[i];
+        });
+      } else {
+        for (const sid of a.ids || []) delete p.sessionRanks[sid];
+      }
+      if (fid !== null && a.expand) p.fold['folder:' + fid] = false;
+      break;
+    }
+    case 'move-folder': {
+      const f = p.folders[a.folderId];
+      if (!f || !Number.isFinite(a.rank)) return false;
+      f.rank = a.rank;
+      f.rankedAt = now;
+      break;
+    }
+    default:
+      throw Error('未知操作');
+  }
+  p.revision++;
+  return true;
+}
+
+export function dateBucket(row, now) {
+  if (busy(row)) return '今天';
+  if (!row.updated) return '更早';
+  const midnight = new Date(now);
+  midnight.setHours(0, 0, 0, 0);
+  if (row.updated >= +midnight) return '今天';
+  midnight.setDate(midnight.getDate() - 1);
+  if (row.updated >= +midnight) return '昨天';
+  midnight.setDate(midnight.getDate() - 6);
+  return row.updated >= +midnight ? '过去 7 天' : '更早';
+}
+
+export function present(row, p, validProjectIds = null) {
+  const s = p.sessions[row.id] || {};
+  const title = s.alias || row.title;
+  const archived = Boolean(s.archivedAt) && !busy(row) && (row.updated || 0) <= (s.archivedUpdated ?? s.archivedAt);
+  const pinned = !archived && Boolean(s.pinnedAt);
+  const unread = !archived && (Boolean(s.unread) || (Boolean(row.unread) && (!s.readAt || row.updated > s.readAt)));
+  const folderId = folderOfSession(p, row.id);
+  const folderProjectId = folderId ? p.folders[folderId]?.projectId : null;
+  const overrideProjectId = p.projectOf && Object.hasOwn(p.projectOf, row.id) ? p.projectOf[row.id] : null;
+  let effectiveProjectId = row.projectId;
+  if (folderProjectId && (!validProjectIds || validProjectIds.has(folderProjectId))) {
+    effectiveProjectId = folderProjectId;
+  } else if (overrideProjectId && (!validProjectIds || validProjectIds.has(overrideProjectId))) {
+    effectiveProjectId = overrideProjectId;
+  }
+  return {
+    ...row,
+    nativeProjectId: row.projectId,
+    projectId: effectiveProjectId,
+    title,
+    original: row.title,
+    meta: s,
+    archived,
+    pinned,
+    unread,
+    folderId,
+  };
+}
+
+function summarize(items) {
+  let waiting = 0, running = 0, unread = 0;
+  for (const r of items) {
+    if (r.status === 'waiting') waiting++;
+    else if (r.status === 'running') running++;
+    if (r.unread) unread++;
+  }
+  return { waiting, running, unread };
+}
+
+export function model(data, p, ui = {}, now = Date.now()) {
+  const terms = (ui.query || '').toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const filter = ui.filter || '';
+  const searching = terms.length > 0 || Boolean(filter);
+  const openedSet = ui.openedProjects || new Set();
+
+  const projectMap = new Map();
+  for (const pr of data.projects || []) {
+    projectMap.set(pr.id, {
+      id: pr.id,
+      defaultName: pr.name,
+      name: p.projectNames[pr.id] || pr.name,
+      customName: p.projectNames[pr.id] || null,
+      pinned: Boolean(p.projects[pr.id]?.pinnedAt),
+      pinnedAt: p.projects[pr.id]?.pinnedAt || 0,
+      isDefault: Boolean(pr.isDefault),
+      kind: pr.kind || 'project',
+    });
+  }
+  for (const r of data.rows) {
+    if (!projectMap.has(r.projectId)) {
+      projectMap.set(r.projectId, {
+        id: r.projectId,
+        defaultName: r.project,
+        name: p.projectNames[r.projectId] || r.project,
+        customName: p.projectNames[r.projectId] || null,
+        pinned: Boolean(p.projects[r.projectId]?.pinnedAt),
+        pinnedAt: p.projects[r.projectId]?.pinnedAt || 0,
+        isDefault: false,
+        kind: 'project',
+      });
+    }
+  }
+  const validProjectIds = new Set(projectMap.keys());
+  const all = data.rows.map(r => present(r, p, validProjectIds));
+
+  const activeRow = all.find(r => r.id === data.active);
+  const currentProjectId = activeRow?.projectId || data.activeProjectId || data.defaultProjectId || null;
+  for (const pr of projectMap.values()) pr.current = pr.id === currentProjectId;
+
+  const matches = r => {
+    if (filter && !(filter === 'unread' ? r.unread : r.status === filter)) return false;
+    if (!terms.length) return true;
+    const prName = projectMap.get(r.projectId)?.name || r.project;
+    const folderName = r.folderId ? p.folders[r.folderId]?.name || '' : '';
+    const hay = [r.title, r.original, r.project, prName, folderName].join(' ').toLowerCase();
+    return terms.every(t => hay.includes(t));
+  };
+
+  const archivedAll = all.filter(r => r.archived);
+  const liveAll = all.filter(r => !r.archived);
+  const byRecent = (a, b) => (b.updated || 0) - (a.updated || 0) || (b.created || 0) - (a.created || 0) || a.id.localeCompare(b.id);
+
+  // Archive view
+  if (ui.archive) {
+    const byProject = new Map();
+    for (const r of archivedAll) {
+      if (!matches(r)) continue;
+      if (!byProject.has(r.projectId)) byProject.set(r.projectId, []);
+      byProject.get(r.projectId).push(r);
+    }
+    const groups = [...byProject.entries()]
+      .map(([projectId, items]) => {
+        items.sort((a, b) => (b.meta.archivedAt || 0) - (a.meta.archivedAt || 0));
+        return { project: projectMap.get(projectId), items };
+      })
+      .sort((a, b) => (b.items[0].meta.archivedAt || 0) - (a.items[0].meta.archivedAt || 0));
+
+    const lines = [];
+    let count = 0;
+    groups.forEach((g, idx) => {
+      if (idx > 0) lines.push({ type: 'spacer', key: 'arch-spacer:' + g.project.id });
+      const k = 'archive:' + g.project.id;
+      const collapsed = !searching && Boolean(p.fold[k]);
+      lines.push({ type: 'archive-group', key: k, project: g.project, count: g.items.length, collapsed });
+      if (!collapsed) {
+        for (const row of g.items) {
+          lines.push({ type: 'session', key: 'session:archive:' + row.id, row, project: g.project, context: 'archive' });
+        }
+      }
+      count += g.items.length;
+    });
+    return { lines, projects: groups.map(g => g.project), hiddenProjects: [], archiveCount: archivedAll.length, count, orderKeys: [] };
+  }
+
+  const lines = [];
+  let matchedCount = 0;
+
+  // 1. Pinned section
+  const pinnedRows = liveAll
+    .filter(r => r.pinned && matches(r))
+    .sort((a, b) => (b.meta.pinnedAt || 0) - (a.meta.pinnedAt || 0));
+  if (pinnedRows.length) {
+    matchedCount += pinnedRows.length;
+    const k = 'pinned';
+    const collapsed = !searching && Boolean(p.fold[k]);
+    lines.push({ type: 'pinned-header', key: k, count: pinnedRows.length, collapsed, counts: summarize(pinnedRows) });
+    if (!collapsed) {
+      const limit = searching ? Infinity : ui.more?.[k] ?? PINNED_LIMIT;
+      const hidden = [];
+      pinnedRows.forEach((row, i) => {
+        if (i < limit || row.id === data.active || busy(row) || row.unread) {
+          lines.push({ type: 'session', key: 'session:pinned:' + row.id, row, project: projectMap.get(row.projectId), context: 'pinned' });
+        } else {
+          hidden.push(i);
+        }
+      });
+      if (hidden.length || limit > PINNED_LIMIT) {
+        lines.push({
+          type: 'more',
+          key: 'more:' + k,
+          moreKey: k,
+          amount: hidden.length,
+          next: hidden.length ? hidden[Math.min(SHOW_MORE_STEP - 1, hidden.length - 1)] + 1 : limit,
+          less: limit > PINNED_LIMIT,
+        });
+      }
+    }
+    lines.push({ type: 'spacer', key: 'pinned-spacer' });
+  }
+
+  const nonPinnedLive = liveAll.filter(r => !r.pinned);
+
+  // 2. Recent (Sort by date) mode
+  if (p.listMode === 'recent') {
+    const order = ['今天', '昨天', '过去 7 天', '更早'];
+    const buckets = new Map(order.map(b => [b, []]));
+    for (const r of nonPinnedLive) {
+      if (!matches(r)) continue;
+      matchedCount++;
+      buckets.get(dateBucket(r, now)).push(r);
+    }
+    let added = 0;
+    for (const label of order) {
+      const items = buckets.get(label);
+      if (!items.length) continue;
+      if (added++ > 0) lines.push({ type: 'spacer', key: 'recent-spacer:' + label });
+      items.sort((a, b) => Number(busy(b)) - Number(busy(a)) || (busy(a) ? (b.created || 0) - (a.created || 0) : byRecent(a, b)));
+      const k = 'recent:' + label;
+      const collapsed = !searching && Boolean(p.fold[k]);
+      lines.push({ type: 'recent-header', key: k, label, count: items.length, collapsed, counts: summarize(items) });
+      if (!collapsed) {
+        for (const row of items) {
+          lines.push({ type: 'session', key: 'session:recent:' + row.id, row, project: projectMap.get(row.projectId), context: 'recent' });
+        }
+      }
+    }
+    if (!searching) {
+      if (added > 0) lines.push({ type: 'spacer', key: 'footer-spacer' });
+      lines.push({ type: 'footer-open', key: 'footer-open' });
+      if (archivedAll.length > 0) lines.push({ type: 'footer-archived', key: 'footer-archived', count: archivedAll.length });
+    }
+    return { lines, projects: [...projectMap.values()], hiddenProjects: [], archiveCount: archivedAll.length, count: matchedCount, orderKeys: [] };
+  }
+
+  // 3. Project groups mode (strict Pi-Web visibility: live sessions / pinned / current / default / has folders / explicitly opened)
+  const sessionsByProject = new Map();
+  const archivedByProject = new Map();
+  for (const r of nonPinnedLive) {
+    if (!sessionsByProject.has(r.projectId)) sessionsByProject.set(r.projectId, []);
+    sessionsByProject.get(r.projectId).push(r);
+  }
+  for (const r of archivedAll) {
+    archivedByProject.set(r.projectId, (archivedByProject.get(r.projectId) || 0) + 1);
+  }
+
+  const visibleProjects = [];
+  const hiddenProjects = [];
+  for (const pr of projectMap.values()) {
+    const rawItems = sessionsByProject.get(pr.id) || [];
+    const matchedItems = rawItems.filter(matches);
+    const hasFolders = projectFolders(p, pr.id, false).length > 0;
+    const include = searching
+      ? matchedItems.length > 0
+      : rawItems.length > 0 || pr.pinned || pr.current || pr.isDefault || hasFolders || openedSet.has(pr.id);
+    if (!include) {
+      hiddenProjects.push(pr);
+      continue;
+    }
+    const latest = rawItems.reduce((m, r) => Math.max(m, r.updated || r.created || 0), 0);
+    visibleProjects.push({
+      ...pr,
+      allItems: rawItems,
+      items: matchedItems,
+      archivedCount: archivedByProject.get(pr.id) || 0,
+      latest,
+    });
+  }
+
+  const posMap = new Map(p.projectOrder.map((k, i) => [k, i]));
+  visibleProjects.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const pa = posMap.has(a.id) ? posMap.get(a.id) : -1;
+    const pb = posMap.has(b.id) ? posMap.get(b.id) : -1;
+    if (pa !== pb) return pa - pb;
+    if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+    if (a.pinned) return b.pinnedAt - a.pinnedAt;
+    return b.latest - a.latest || a.name.localeCompare(b.name);
+  });
+
+  visibleProjects.forEach((pr, idx) => {
+    if (idx > 0) lines.push({ type: 'spacer', key: 'group-spacer:' + pr.id });
+    matchedCount += pr.items.length;
+    const gk = 'group:' + pr.id;
+    const expanded = searching ? true : isGroupExpanded(p, pr.id, pr.current || pr.isDefault || pr.allItems.length > 0 || openedSet.has(pr.id));
+    const counts = summarize(pr.items);
+    lines.push({
+      type: 'group',
+      key: gk,
+      project: pr,
+      expanded,
+      count: pr.items.length,
+      counts,
+    });
+    if (!expanded) return;
+
+    const folders = projectFolders(p, pr.id, true);
+    const folderIds = new Set(folders.map(f => f.id));
+    const inFolder = new Map();
+    const ungrouped = [];
+    for (const r of pr.items) {
+      if (r.folderId && folderIds.has(r.folderId)) {
+        if (!inFolder.has(r.folderId)) inFolder.set(r.folderId, []);
+        inFolder.get(r.folderId).push(r);
+      } else {
+        ungrouped.push(r);
+      }
+    }
+    const activeFolders = folders.filter(f => {
+      const members = inFolder.get(f.id) || [];
+      if (searching) return members.length > 0;
+      return !f.archivedAt || members.length > 0;
+    });
+
+    const sortMembers = list => list.sort((a, b) => sessionSortKey(p, b) - sessionSortKey(p, a) || byRecent(a, b));
+    sortMembers(ungrouped);
+    for (const members of inFolder.values()) sortMembers(members);
+
+    if (!activeFolders.length && !ungrouped.length) {
+      lines.push({ type: 'empty', key: 'empty:' + pr.id, project: pr });
+      return;
+    }
+
+    const entries = [];
+    ungrouped.forEach((row, i) => entries.push({ kind: 'session', row, sortKey: sessionSortKey(p, row), i }));
+    activeFolders.forEach((folder, i) => {
+      const members = inFolder.get(folder.id) || [];
+      entries.push({ kind: 'folder', folder, members, sortKey: folderSortKey(p, folder, members), i: ungrouped.length + i });
+    });
+    entries.sort((a, b) => b.sortKey - a.sortKey || a.i - b.i);
+
+    const shownMore = ui.more?.[gk] ?? 0;
+    let sessSeen = 0, folderSeen = 0, overflow = 0, revealed = 0;
+    const visibleEntries = [];
+    for (const e of entries) {
+      const inBase = searching
+        ? true
+        : e.kind === 'session'
+          ? sessSeen++ < GROUP_LIMIT
+          : folderSeen++ < FOLDER_LIMIT;
+      const flagged =
+        !inBase &&
+        (e.kind === 'session'
+          ? e.row.id === data.active || busy(e.row) || e.row.unread
+          : e.members.some(m => m.id === data.active || busy(m) || m.unread));
+      if (inBase || flagged) {
+        visibleEntries.push(e);
+      } else {
+        if (overflow < shownMore) {
+          visibleEntries.push(e);
+          revealed++;
+        }
+        overflow++;
+      }
+    }
+
+    for (const e of visibleEntries) {
+      if (e.kind === 'session') {
+        lines.push({ type: 'session', key: 'session:group:' + e.row.id, row: e.row, project: pr, context: 'group', sortKey: e.sortKey });
+      } else {
+        const fk = 'folder:' + e.folder.id;
+        const fExpanded = searching ? true : isFolderExpanded(p, e.folder.id);
+        lines.push({
+          type: 'folder',
+          key: fk,
+          folder: e.folder,
+          project: pr,
+          members: e.members,
+          expanded: fExpanded,
+          counts: summarize(e.members),
+          sortKey: e.sortKey,
+        });
+        if (fExpanded) {
+          for (const row of e.members) {
+            lines.push({
+              type: 'session',
+              key: 'session:group:' + row.id,
+              row,
+              project: pr,
+              context: 'group',
+              folderId: e.folder.id,
+              sortKey: sessionSortKey(p, row),
+            });
+          }
+        }
+      }
+    }
+    const hiddenCount = overflow - revealed;
+    if (hiddenCount > 0 || shownMore > 0) {
+      lines.push({
+        type: 'more',
+        key: 'more:' + gk,
+        moreKey: gk,
+        amount: hiddenCount,
+        next: Math.min(overflow, shownMore + SHOW_MORE_STEP),
+        less: shownMore > 0,
+      });
+    }
+  });
+
+  if (!searching) {
+    if (visibleProjects.length > 0) lines.push({ type: 'spacer', key: 'footer-spacer' });
+    lines.push({ type: 'footer-open', key: 'footer-open' });
+    if (archivedAll.length > 0) lines.push({ type: 'footer-archived', key: 'footer-archived', count: archivedAll.length });
+  }
+
+  return {
+    lines,
+    projects: visibleProjects,
+    hiddenProjects,
+    archiveCount: archivedAll.length,
+    count: matchedCount,
+    orderKeys: visibleProjects.map(pr => pr.id),
+  };
+}

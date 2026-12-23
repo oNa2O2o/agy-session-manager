@@ -1,0 +1,272 @@
+import { hostContext, describeHost } from './adapter.mjs';
+import { sidebar } from './view.mjs';
+import { decode } from './model.mjs';
+
+export function runtime(command, css) {
+  const slot = Symbol.for('asm.preview.v1');
+  const existing = window[slot];
+  if (command === 'off' || (command === 'toggle' && existing)) {
+    existing?.exit();
+    return { mode: 'native' };
+  }
+  if (command === 'mount' && existing) return { mode: 'preview', existing: true };
+
+  const start = hostContext(existing?.node);
+  const report = describeHost(start);
+  const originList = start.list;
+  const container = originList.parentElement;
+  const node = document.createElement('div');
+  node.dataset.asm = 'session-list';
+  const shadow = node.attachShadow({ mode: 'open' });
+
+  const theme = () => {
+    const rgb = getComputedStyle(originList).color.match(/\d+/g)?.slice(0, 3).map(Number);
+    if (rgb) node.toggleAttribute('light', rgb.reduce((a, b) => a + b, 0) < 380);
+    const aside = originList.closest('aside') || originList.parentElement?.parentElement?.parentElement?.parentElement;
+    const bg = aside && getComputedStyle(aside).backgroundColor;
+    if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') node.style.setProperty('--asm-bg', bg);
+  };
+  theme();
+
+  if (command === 'probe') {
+    const view = sidebar(shadow, css, {
+      data: start.data,
+      exitName: '返回原生',
+      exit() {},
+      open() {},
+      projectActions: start.createProjectItems,
+    });
+    try {
+      return { ...report, mode: 'detached', ...view.stats(), mounted: Boolean(existing) };
+    } finally {
+      view.dispose();
+    }
+  }
+
+  if (existing || !['toggle', 'mount', 'smoke'].includes(command)) throw Error('当前已启用或操作无效');
+  if (!report.routeBuild || !report.subscribe || report.unknownStatus) throw Error('导航、订阅或状态接口不匹配');
+  if (originList.clientWidth < 180 || originList.clientHeight < 120 || originList.inert) throw Error('请先展开反重力会话列表');
+  if (originList.contains(document.activeElement)) throw Error('正在操作原生列表，暂不切换');
+
+  const smoke = command === 'smoke';
+  const storageKey = 'asm:sidebar:v2';
+  if (!smoke && localStorage.getItem(storageKey) === null && localStorage.getItem('asm:sidebar:v1') !== null) {
+    try {
+      const migrated = decode(localStorage.getItem('asm:sidebar:v1'));
+      localStorage.setItem(storageKey, JSON.stringify(migrated));
+    } catch {}
+  }
+
+  const before = { focus: document.activeElement, path: location.href, raw: localStorage.getItem(storageKey) };
+  let view, timer, queued, unsubscribe, closed = false, invalid = 0;
+  let pendingFolder = null; // { folderId, projectId, since, knownIds }
+  let signature = JSON.stringify(start.data);
+  let lastMinute = Math.floor(Date.now() / 60000);
+  const prevInert = originList.inert;
+
+  const newInProject = projectId => {
+    if (smoke || closed) return;
+    pendingFolder = null;
+    try {
+      const h = hostContext(node);
+      const target = projectId || h.data.defaultProjectId;
+      if (typeof h.startNewInProject === 'function' && target) {
+        h.startNewInProject(target);
+      } else {
+        h.router.navigate({ to: '/', search: target ? { project: target } : {} });
+      }
+      schedule();
+    } catch {
+      exit();
+    }
+  };
+
+  const newInFolder = (projectId, folderId) => {
+    if (smoke || closed) return;
+    try {
+      const h = hostContext(node);
+      const target = projectId || h.data.defaultProjectId;
+      pendingFolder = {
+        folderId,
+        projectId: target,
+        since: Date.now(),
+        knownIds: new Set(h.data.rows.map(r => r.id)),
+      };
+      if (typeof h.startNewInProject === 'function' && target) {
+        h.startNewInProject(target);
+      } else {
+        h.router.navigate({ to: '/', search: target ? { project: target } : {} });
+      }
+      schedule();
+    } catch {
+      exit();
+    }
+  };
+
+  // Intercept native top "New Conversation" button so it defaults to Antigravity工作目录 too.
+  const interceptTopNew = ev => {
+    if (smoke || closed) return;
+    const btn = ev.target?.closest?.('[data-testid="new-conversation-button"]');
+    if (!btn) return;
+    try {
+      const h = hostContext(node);
+      if (h.data.defaultProjectId && typeof h.startNewInProject === 'function') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+        pendingFolder = null;
+        h.startNewInProject(h.data.defaultProjectId);
+        schedule();
+      }
+    } catch {}
+  };
+
+  const exit = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(timer);
+    clearTimeout(queued);
+    document.removeEventListener('click', interceptTopNew, true);
+    originList.inert = prevInert;
+    node.remove();
+    if (window[slot]?.node === node) delete window[slot];
+    window.removeEventListener('pagehide', exit);
+    try {
+      unsubscribe?.();
+    } finally {
+      view?.dispose();
+    }
+  };
+
+  function health() {
+    const panel = shadow.querySelector('.asm');
+    const button = shadow.querySelector('.toolbar button[aria-label="更多选项"]');
+    if (!panel || !button) throw Error('增强列表缺少菜单入口');
+    const a = panel.getBoundingClientRect();
+    const b = originList.getBoundingClientRect();
+    const c = button.getBoundingClientRect();
+    const offset = Math.max(...['left', 'top', 'bottom', 'right'].map(k => Math.abs(a[k] - b[k])));
+    if (a.width < 180 || a.height < 120 || offset > 2 || c.width < 12 || c.height < 12 || c.right > a.right + 1 || c.bottom > a.bottom + 1) {
+      throw Error('增强列表与宿主区域不匹配');
+    }
+    if (document.elementFromPoint(c.left + c.width / 2, c.top + c.height / 2) !== node) {
+      throw Error('侧栏被遮挡，保留原生列表');
+    }
+    return { width: Math.round(a.width), height: Math.round(a.height), offset, exitVisible: true, ...view.stats() };
+  }
+
+  const sync = () => {
+    if (closed) return;
+    if (!node.isConnected || !originList.isConnected || originList.parentElement !== container || !shadow.querySelector('.asm')) {
+      return exit();
+    }
+    if (document.hidden || !originList.clientWidth) return;
+    try {
+      const h = hostContext(node);
+      if (h.list !== originList || h.store !== start.store) return exit();
+      if (pendingFolder) {
+        if (Date.now() - pendingFolder.since > 10 * 60 * 1000) {
+          pendingFolder = null;
+        } else if (h.data.active && !pendingFolder.knownIds.has(h.data.active)) {
+          const { folderId } = pendingFolder;
+          const sid = h.data.active;
+          pendingFolder = null;
+          view.assignToFolder(sid, folderId);
+        }
+      }
+      const sig = JSON.stringify(h.data);
+      const minute = Math.floor(Date.now() / 60000);
+      if (signature !== sig || minute !== lastMinute) {
+        view.update(h.data);
+        signature = sig;
+        lastMinute = minute;
+      }
+      theme();
+      invalid = 0;
+    } catch {
+      if (++invalid >= 2) exit();
+    }
+  };
+
+  const schedule = () => {
+    if (!queued && !closed) {
+      queued = setTimeout(() => {
+        queued = 0;
+        sync();
+      }, 280);
+    }
+  };
+
+  const open = async id => {
+    if (smoke || closed) throw Error('当前不可导航');
+    pendingFolder = null;
+    const h = hostContext(node);
+    if (!h.data.rows.some(r => r.id === id) || h.list !== originList) throw Error('会话已变动');
+    if (h.data.active === id) return;
+    const route = h.route(id);
+    const expected = '/c/' + id;
+    if (h.router.buildLocation(route)?.pathname !== expected) throw Error('路由变动');
+    let timeout;
+    try {
+      await Promise.race([
+        h.router.navigate(route),
+        new Promise((_, fail) => {
+          timeout = setTimeout(() => fail(Error('导航超时')), 4500);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (location.pathname !== expected) throw Error('未切换到预期会话');
+    sync();
+  };
+
+  try {
+    view = sidebar(shadow, css, {
+      data: start.data,
+      storageKey: smoke ? null : storageKey,
+      exitName: '返回原生侧栏',
+      exit,
+      open,
+      newInProject,
+      newInFolder,
+      projectActions: start.createProjectItems,
+    });
+    unsubscribe = start.store.subscribe(schedule);
+    if (typeof unsubscribe !== 'function') throw Error('宿主未提供订阅清理函数');
+    container.append(node);
+    view.reveal();
+    const layout = health();
+    originList.inert = true;
+    if (smoke) {
+      if ((start.data.active && !shadow.querySelector('.line.current')) || layout.count !== report.listed) {
+        throw Error('当前会话未选中或计数异常');
+      }
+      const menuBtn = shadow.querySelector('.toolbar button[aria-label="更多选项"]');
+      menuBtn.click();
+      const exitBtn = [...shadow.querySelectorAll('.menu button')].find(b => b.textContent.includes('返回原生侧栏'));
+      if (!exitBtn) throw Error('菜单缺少退出按钮');
+      exitBtn.click();
+      if (before.focus && before.focus !== document.activeElement && before.focus.isConnected) before.focus.focus({ preventScroll: true });
+      const restored =
+        closed &&
+        !originList.inert &&
+        !node.isConnected &&
+        before.focus === document.activeElement &&
+        before.path === location.href &&
+        before.raw === localStorage.getItem(storageKey);
+      if (!restored) throw Error('还原检查未通过');
+      return { mode: 'smoke', ...report, ...layout, restored };
+    }
+    document.addEventListener('click', interceptTopNew, true);
+    window[slot] = { exit, node };
+    window.addEventListener('pagehide', exit, { once: true });
+    timer = setInterval(sync, 1800);
+    return { mode: 'preview', ...report, ...layout };
+  } catch (e) {
+    exit();
+    throw e;
+  } finally {
+    if (smoke) exit();
+  }
+}

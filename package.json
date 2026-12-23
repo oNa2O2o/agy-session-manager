@@ -1,0 +1,24 @@
+{
+  "name": "ag-session-manager",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Pi-Web style session sidebar for Antigravity Desktop (virtual folders, pins, archive, date sort, default workspace routing & native new-project support)",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/core.test.mjs tests/compat.test.mjs tests/relay.test.mjs",
+    "test:browser": "node tests/browser.mjs",
+    "preflight": "node scripts/preflight.mjs",
+    "probe": "node scripts/desktop.mjs probe",
+    "smoke": "node scripts/desktop.mjs smoke",
+    "mount": "node scripts/desktop.mjs mount",
+    "reload": "node scripts/desktop.mjs reload",
+    "off": "node scripts/desktop.mjs off",
+    "backup": "node scripts/desktop.mjs backup",
+    "restore": "node scripts/desktop.mjs restore"
+  },
+  "engines": {
+    "node": ">=22.4.0"
+  },
+  "license": "MIT"
+}

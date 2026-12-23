@@ -1,0 +1,2277 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-NGHC2SJeRFWgBDVA8QwnN9c3OhDsHK9vSR8OLkCOgDs='; base-uri 'none'; form-action 'none'"><title>ASM · 会话侧栏交互预览</title>
+<style>
+*{box-sizing:border-box}body{--bg:#101114;--paper:#18191d;--fg:#e8ebf1;--muted:#959dab;--line:#ffffff13;--mint:#62d4ad;--accent:#94b6ff;margin:0;background:var(--bg);color:var(--fg);font:14px/1.65 'Segoe UI','Microsoft YaHei UI',sans-serif}body.light{--bg:#f4f6f9;--paper:white;--fg:#1b2233;--muted:#58677d;--line:#1018211c;--mint:#008867;--accent:#215ec4}button{cursor:pointer;color:inherit;border:1px solid var(--line);border-radius:8px;background:transparent;padding:6px 12px;font:inherit;font-size:12px}button:hover{border-color:var(--accent)}nav,.tools,.brand,footer,.top{display:flex;align-items:center;gap:10px}.brand{font-weight:650;letter-spacing:.5px}.brand svg{width:24px;stroke:var(--mint)}nav{justify-content:space-between;padding:0 3%;height:60px;border-bottom:1px solid var(--line)}.note,small,footer,.top{color:var(--muted);font-size:12px}.note{border:1px solid var(--line);padding:2px 7px;border-radius:7px;font-weight:400}main{width:min(1110px,96vw);margin:3vh auto 0;display:grid;grid-template-columns:clamp(265px,28vw,330px) 1fr;background:var(--paper);border:1px solid var(--line);border-radius:16px;overflow:hidden;height:calc(92dvh - 84px);min-height:490px}aside{position:relative;border-right:1px solid var(--line);min-width:0}article{display:flex;flex-direction:column;min-width:0;overflow:auto}.top{padding:17px 22px;border-bottom:1px solid var(--line)}#state{margin-left:auto;color:var(--mint)}.story{margin:auto 0;padding:24px clamp(20px,5vw,72px)}h1{font-size:clamp(22px,2.2vw,32px);line-height:1.35;margin:12px 0 18px;overflow-wrap:anywhere;letter-spacing:-.5px}.label{font-size:11px;color:var(--accent);letter-spacing:1.3px;font-weight:600}.story p{max-width:480px;color:var(--muted);margin:0 0 22px}.examples{display:grid;gap:14px;padding:20px 0;border-top:1px solid var(--line);margin-top:22px}.examples div{display:flex;align-items:center;gap:12px}.examples b{color:var(--muted);font:12px ui-monospace,monospace;letter-spacing:1px}footer{justify-content:center;padding:10px}#again{position:absolute;inset:40% 15% auto}#again[hidden]{display:none}
+@media(max-width:670px){.note,article,footer{display:none}main{grid-template-columns:1fr;height:calc(100dvh - 74px);margin:6px auto}nav{height:52px}.tools{gap:4px}.tools button{padding:5px 7px}}
+</style></head><body><nav><div class="brand"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><rect x="2" y="3" width="20" height="18" rx="4"/><path d="M9 4v16M5 8h1M5 12h1"/></svg>ASM <span class="note">独立预览 · 模拟数据</span></div><div class="tools"><button id="load">1,000 条测试</button><button id="theme">切换明暗</button><button id="reset">重置预览</button></div></nav>
+<main><aside><button id="again" hidden>重新打开增强侧栏</button><div id="surface"></div></aside><article><div class="top"><span>Antigravity</span> / <span id="project"></span><span id="state"></span></div><div class="story"><div class="label">SESSION MANAGER &nbsp; / &nbsp; 交互预览</div><h1 id="title"></h1><p>左边是可操作的会话列表。这里用示例会话演示选择结果，不会向模型发送消息，也不会修改反重力。</p><button id="finish">模拟后台任务完成</button><div class="examples"><div><b>01</b> 在项目下手动新建虚拟分组，拖拽或右键移入会话</div><div><b>02</b> 点击「新建会话」默认放进「Antigravity工作目录」</div><div><b>03</b> 切换按项目 / 按日期排序，底部支持新建项目</div></div><small id="volume"></small></div></article></main><footer>预览数据只在本机浏览器保存，与反重力桌面配置隔离。</footer><script>(()=>{'use strict';
+const statusNames = { waiting: '等待输入', running: '运行中', error: '异常', unread: '未读', unknown: '状态未知', idle: '空闲' };
+const busy = row => row.status === 'waiting' || row.status === 'running';
+const GROUP_LIMIT = 6;
+const FOLDER_LIMIT = 6;
+const PINNED_LIMIT = 8;
+const SHOW_MORE_STEP = 20;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+function initial() {
+  return {
+    v: 2,
+    revision: 0,
+    listMode: 'project',
+    sessions: {},
+    projects: {},
+    projectOrder: [],
+    projectNames: {},
+    folders: {},
+    folderOf: {},
+    projectOf: {},
+    sessionRanks: {},
+    fold: {},
+  };
+}
+
+function decode(raw) {
+  if (raw === null || raw === undefined) return initial();
+  const p = JSON.parse(raw);
+  if (!p || typeof p !== 'object' || Array.isArray(p)) throw Error('配置格式异常');
+  if (p.v === 1) return migrateV1(p);
+  if (
+    p.v !== 2 ||
+    (p.listMode !== 'project' && p.listMode !== 'recent') ||
+    !Number.isSafeInteger(p.revision) ||
+    !Array.isArray(p.projectOrder) ||
+    !p.projectOrder.every(k => typeof k === 'string') ||
+    ['sessions', 'projects', 'projectNames', 'folders', 'folderOf', 'sessionRanks', 'fold'].some(
+      k => !p[k] || typeof p[k] !== 'object' || Array.isArray(p[k])
+    )
+  ) {
+    throw Error('配置格式不匹配，保留原数据');
+  }
+  if (!p.projectOf || typeof p.projectOf !== 'object' || Array.isArray(p.projectOf)) p.projectOf = {};
+  return p;
+}
+
+function migrateV1(old) {
+  const next = initial();
+  next.listMode = old.mode === 'date' ? 'recent' : 'project';
+  next.revision = Number.isSafeInteger(old.revision) ? old.revision + 1 : 1;
+  if (old.flags && typeof old.flags === 'object') {
+    for (const [id, f] of Object.entries(old.flags)) {
+      if (!/^[a-z0-9-]{1,128}$/i.test(id) || !f || typeof f !== 'object') continue;
+      const entry = {};
+      if (Number.isFinite(f.pin)) entry.pinnedAt = f.pin;
+      if (Number.isFinite(f.archived)) entry.archivedAt = f.archived;
+      if (Number.isFinite(f.at)) entry.archivedUpdated = f.at;
+      if (typeof f.alias === 'string' && f.alias.trim()) entry.alias = f.alias.trim().slice(0, 140);
+      if (Number.isFinite(f.read)) entry.readAt = f.read;
+      if (f.unread === true) entry.unread = true;
+      if (Object.keys(entry).length) next.sessions[id] = entry;
+    }
+  }
+  if (old.names && typeof old.names === 'object') {
+    for (const [k, v] of Object.entries(old.names)) {
+      if (k.startsWith('workspace:') && typeof v === 'string' && v.trim()) {
+        next.projectNames[k.slice(10)] = v.trim().slice(0, 80);
+      }
+    }
+  }
+  if (old.stars && typeof old.stars === 'object') {
+    for (const [k, v] of Object.entries(old.stars)) {
+      if (k.startsWith('workspace:') && v) next.projects[k.slice(10)] = { pinnedAt: Date.now() };
+    }
+  }
+  return next;
+}
+
+function cleanName(value, max = 80) {
+  return String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim().slice(0, max);
+}
+
+function folderOfSession(p, id) {
+  const fid = p.folderOf && Object.hasOwn(p.folderOf, id) ? p.folderOf[id] : undefined;
+  return fid && p.folders && Object.hasOwn(p.folders, fid) ? fid : undefined;
+}
+
+function projectFolders(p, projectId, includeArchived = false) {
+  const list = [];
+  for (const [id, f] of Object.entries(p.folders || {})) {
+    if (!f || f.projectId !== projectId) continue;
+    if (!includeArchived && f.archivedAt !== undefined) continue;
+    list.push({ id, ...f });
+  }
+  return list.sort((a, b) => (b.rank ?? b.createdAt ?? 0) - (a.rank ?? a.createdAt ?? 0) || b.createdAt - a.createdAt);
+}
+
+function sessionSortKey(p, row) {
+  const rank = p.sessionRanks && Object.hasOwn(p.sessionRanks, row.id) ? p.sessionRanks[row.id] : undefined;
+  return typeof rank === 'number' && Number.isFinite(rank) ? rank : row.updated || row.created || 0;
+}
+
+function folderSortKey(p, folder, members) {
+  let latest = 0;
+  for (const m of members) {
+    const t = m.updated || m.created || 0;
+    if (t > latest) latest = t;
+  }
+  let base = Number.isFinite(folder.createdAt) ? folder.createdAt : 0;
+  for (const m of members) {
+    const k = sessionSortKey(p, m);
+    if (k > base) base = k;
+  }
+  if (typeof folder.rank === 'number' && Number.isFinite(folder.rank)) {
+    const rankedAt = typeof folder.rankedAt === 'number' ? folder.rankedAt : 0;
+    if (latest > rankedAt && latest > folder.rank) return latest;
+    return folder.rank;
+  }
+  return base;
+}
+
+function isGroupExpanded(p, projectId, isCurrentOrDefault) {
+  const k = 'group:' + projectId;
+  if (Object.hasOwn(p.fold, k)) return !p.fold[k];
+  return Boolean(isCurrentOrDefault || p.projects[projectId]?.pinnedAt);
+}
+
+function isFolderExpanded(p, folderId) {
+  const k = 'folder:' + folderId;
+  return Object.hasOwn(p.fold, k) ? !p.fold[k] : false;
+}
+
+function unarchiveFoldersOf(p, ids) {
+  for (const id of ids) {
+    const fid = folderOfSession(p, id);
+    if (fid && p.folders[fid]?.archivedAt !== undefined) delete p.folders[fid].archivedAt;
+  }
+}
+
+function cleanSessionEntry(p, id, entry) {
+  if (!Object.keys(entry).length) delete p.sessions[id];
+  else p.sessions[id] = entry;
+}
+
+function snapshotSessions(p, ids) {
+  return [...new Set(ids)].map(id => {
+    const s = p.sessions[id];
+    return {
+      id,
+      pinnedAt: s?.pinnedAt ?? null,
+      archivedAt: s?.archivedAt ?? null,
+      archivedUpdated: s?.archivedUpdated ?? null,
+      unread: s?.unread ?? null,
+    };
+  });
+}
+
+function action(p, a) {
+  const now = a.now ?? Date.now();
+  const row = a.row;
+  if (row && !/^[a-z0-9-]{1,128}$/i.test(row.id)) throw Error('无效会话');
+  const getS = id => ({ ...(p.sessions[id] || {}) });
+  if (!p.projectOf) p.projectOf = {};
+
+  switch (a.kind) {
+    case 'list-mode':
+      if (a.value === 'project' || a.value === 'recent') p.listMode = a.value;
+      break;
+    case 'fold': {
+      const currentClosed = Object.hasOwn(p.fold, a.key) ? Boolean(p.fold[a.key]) : Boolean(a.defaultClosed);
+      p.fold[a.key] = !currentClosed;
+      break;
+    }
+    case 'set-fold':
+      p.fold[a.key] = Boolean(a.closed);
+      break;
+    case 'set-all-groups':
+      for (const id of a.projectIds || []) p.fold['group:' + id] = Boolean(a.closed);
+      if (a.keepOpenId) p.fold['group:' + a.keepOpenId] = false;
+      break;
+    case 'record-projects': {
+      const missing = (a.keys || []).filter(k => typeof k === 'string' && !p.projectOrder.includes(k));
+      if (!missing.length) return false;
+      p.projectOrder = [...missing, ...p.projectOrder];
+      break;
+    }
+    case 'pin-project': {
+      const id = a.projectId;
+      const wasPinned = Boolean(p.projects[id]?.pinnedAt);
+      if (wasPinned) delete p.projects[id];
+      else p.projects[id] = { pinnedAt: now };
+      if (p.projectOrder.length) {
+        const list = p.projectOrder.filter(k => k !== id);
+        let idx = 0;
+        if (!wasPinned) {
+          list.forEach((k, i) => {
+            if (p.projects[k]?.pinnedAt) idx = i + 1;
+          });
+        } else {
+          idx = list.findIndex(k => !p.projects[k]?.pinnedAt);
+          if (idx < 0) idx = list.length;
+        }
+        list.splice(idx, 0, id);
+        p.projectOrder = list;
+      }
+      break;
+    }
+    case 'move-project': {
+      const { projectId, anchorId, after } = a;
+      if (!projectId || !anchorId || projectId === anchorId) return false;
+      if (Boolean(p.projects[projectId]?.pinnedAt) !== Boolean(p.projects[anchorId]?.pinnedAt)) return false;
+      const list = p.projectOrder.filter(k => k !== projectId);
+      if (!list.includes(anchorId)) list.unshift(anchorId);
+      const idx = list.indexOf(anchorId);
+      list.splice(after ? idx + 1 : idx, 0, projectId);
+      p.projectOrder = list;
+      break;
+    }
+    case 'rename-project': {
+      const name = cleanName(a.value, 80);
+      if (!name || name === a.defaultName) delete p.projectNames[a.projectId];
+      else p.projectNames[a.projectId] = name;
+      break;
+    }
+    case 'rename-session': {
+      const s = getS(row.id);
+      const name = cleanName(a.value, 140);
+      if (!name || name === row.title) delete s.alias;
+      else s.alias = name;
+      cleanSessionEntry(p, row.id, s);
+      break;
+    }
+    case 'pin': {
+      const s = getS(row.id);
+      if (s.pinnedAt) delete s.pinnedAt;
+      else {
+        s.pinnedAt = now;
+        delete s.archivedAt;
+        delete s.archivedUpdated;
+        unarchiveFoldersOf(p, [row.id]);
+      }
+      cleanSessionEntry(p, row.id, s);
+      break;
+    }
+    case 'archive': {
+      const rows = a.rows || [row];
+      for (const r of rows) {
+        if (busy(r) || r.status === 'unknown') throw Error('运行中或状态未知的会话不能归档');
+      }
+      for (const r of rows) {
+        const s = getS(r.id);
+        s.archivedAt = now;
+        s.archivedUpdated = r.updated;
+        delete s.pinnedAt;
+        delete s.unread;
+        s.readAt = Math.max(s.readAt || 0, r.updated || 0);
+        cleanSessionEntry(p, r.id, s);
+      }
+      break;
+    }
+    case 'unarchive': {
+      const ids = a.ids || [row.id];
+      for (const id of ids) {
+        const s = getS(id);
+        delete s.archivedAt;
+        delete s.archivedUpdated;
+        cleanSessionEntry(p, id, s);
+      }
+      unarchiveFoldersOf(p, ids);
+      break;
+    }
+    case 'restore-snapshot': {
+      for (const item of a.snapshot || []) {
+        const s = getS(item.id);
+        if (item.pinnedAt === null) delete s.pinnedAt;
+        else s.pinnedAt = item.pinnedAt;
+        if (item.archivedAt === null) delete s.archivedAt;
+        else s.archivedAt = item.archivedAt;
+        if (item.archivedUpdated === null) delete s.archivedUpdated;
+        else s.archivedUpdated = item.archivedUpdated;
+        if (item.unread === null) delete s.unread;
+        else s.unread = item.unread;
+        cleanSessionEntry(p, item.id, s);
+      }
+      unarchiveFoldersOf(p, (a.snapshot || []).filter(x => x.archivedAt === null).map(x => x.id));
+      if (a.folderId && p.folders[a.folderId]) delete p.folders[a.folderId].archivedAt;
+      break;
+    }
+    case 'read': {
+      const s = getS(row.id);
+      s.readAt = Math.max(s.readAt || 0, row.updated || now);
+      delete s.unread;
+      cleanSessionEntry(p, row.id, s);
+      break;
+    }
+    case 'unread': {
+      const s = getS(row.id);
+      s.unread = true;
+      cleanSessionEntry(p, row.id, s);
+      break;
+    }
+    case 'create-folder': {
+      const id = a.id;
+      const name = cleanName(a.name || '新分组', 80) || '新分组';
+      if (!id || !a.projectId) throw Error('无效分组参数');
+      p.folders[id] = { projectId: a.projectId, name, createdAt: now };
+      p.fold['group:' + a.projectId] = false;
+      p.fold['folder:' + id] = false;
+      for (const sid of a.ids || []) {
+        p.folderOf[sid] = id;
+        delete p.sessionRanks[sid];
+      }
+      break;
+    }
+    case 'rename-folder': {
+      const f = p.folders[a.folderId];
+      if (!f) return false;
+      const name = cleanName(a.value, 80);
+      if (!name || name === f.name) return false;
+      f.name = name;
+      break;
+    }
+    case 'delete-folder': {
+      if (!p.folders[a.folderId]) return false;
+      const pid = p.folders[a.folderId].projectId;
+      delete p.folders[a.folderId];
+      delete p.fold['folder:' + a.folderId];
+      for (const [sid, fid] of Object.entries(p.folderOf)) {
+        if (fid === a.folderId) {
+          delete p.folderOf[sid];
+          if (pid) p.projectOf[sid] = pid;
+        }
+      }
+      break;
+    }
+    case 'archive-folder': {
+      const f = p.folders[a.folderId];
+      if (!f) return false;
+      const rows = a.rows || [];
+      for (const r of rows) {
+        if (busy(r) || r.status === 'unknown') continue;
+        const s = getS(r.id);
+        s.archivedAt = now;
+        s.archivedUpdated = r.updated;
+        delete s.pinnedAt;
+        delete s.unread;
+        s.readAt = Math.max(s.readAt || 0, r.updated || 0);
+        cleanSessionEntry(p, r.id, s);
+      }
+      f.archivedAt = now;
+      break;
+    }
+    case 'move-to-folder': {
+      const fid = a.folderId;
+      if (fid !== null && !p.folders[fid]) throw Error('分组不存在');
+      const targetProjectId = fid ? p.folders[fid].projectId : a.projectId || null;
+      let changed = false;
+      for (const sid of a.ids || []) {
+        if (fid === null) {
+          if (Object.hasOwn(p.folderOf, sid)) {
+            delete p.folderOf[sid];
+            changed = true;
+          }
+          if (targetProjectId && p.projectOf[sid] !== targetProjectId) {
+            p.projectOf[sid] = targetProjectId;
+            changed = true;
+          }
+        } else {
+          if (p.folderOf[sid] !== fid) {
+            p.folderOf[sid] = fid;
+            changed = true;
+          }
+          if (targetProjectId) p.projectOf[sid] = targetProjectId;
+        }
+        delete p.sessionRanks[sid];
+      }
+      if (fid !== null && a.expand) p.fold['folder:' + fid] = false;
+      if (!changed) return false;
+      break;
+    }
+    case 'place-sessions': {
+      const fid = a.folderId;
+      if (fid !== null && !p.folders[fid]) throw Error('分组不存在');
+      const targetProjectId = fid ? p.folders[fid].projectId : a.projectId || null;
+      for (const sid of a.ids || []) {
+        if (fid === null) delete p.folderOf[sid];
+        else p.folderOf[sid] = fid;
+        if (targetProjectId) p.projectOf[sid] = targetProjectId;
+      }
+      if (Array.isArray(a.ranks)) {
+        (a.ids || []).forEach((sid, i) => {
+          if (Number.isFinite(a.ranks[i])) p.sessionRanks[sid] = a.ranks[i];
+        });
+      } else {
+        for (const sid of a.ids || []) delete p.sessionRanks[sid];
+      }
+      if (fid !== null && a.expand) p.fold['folder:' + fid] = false;
+      break;
+    }
+    case 'move-folder': {
+      const f = p.folders[a.folderId];
+      if (!f || !Number.isFinite(a.rank)) return false;
+      f.rank = a.rank;
+      f.rankedAt = now;
+      break;
+    }
+    default:
+      throw Error('未知操作');
+  }
+  p.revision++;
+  return true;
+}
+
+function dateBucket(row, now) {
+  if (busy(row)) return '今天';
+  if (!row.updated) return '更早';
+  const midnight = new Date(now);
+  midnight.setHours(0, 0, 0, 0);
+  if (row.updated >= +midnight) return '今天';
+  midnight.setDate(midnight.getDate() - 1);
+  if (row.updated >= +midnight) return '昨天';
+  midnight.setDate(midnight.getDate() - 6);
+  return row.updated >= +midnight ? '过去 7 天' : '更早';
+}
+
+function present(row, p, validProjectIds = null) {
+  const s = p.sessions[row.id] || {};
+  const title = s.alias || row.title;
+  const archived = Boolean(s.archivedAt) && !busy(row) && (row.updated || 0) <= (s.archivedUpdated ?? s.archivedAt);
+  const pinned = !archived && Boolean(s.pinnedAt);
+  const unread = !archived && (Boolean(s.unread) || (Boolean(row.unread) && (!s.readAt || row.updated > s.readAt)));
+  const folderId = folderOfSession(p, row.id);
+  const folderProjectId = folderId ? p.folders[folderId]?.projectId : null;
+  const overrideProjectId = p.projectOf && Object.hasOwn(p.projectOf, row.id) ? p.projectOf[row.id] : null;
+  let effectiveProjectId = row.projectId;
+  if (folderProjectId && (!validProjectIds || validProjectIds.has(folderProjectId))) {
+    effectiveProjectId = folderProjectId;
+  } else if (overrideProjectId && (!validProjectIds || validProjectIds.has(overrideProjectId))) {
+    effectiveProjectId = overrideProjectId;
+  }
+  return {
+    ...row,
+    nativeProjectId: row.projectId,
+    projectId: effectiveProjectId,
+    title,
+    original: row.title,
+    meta: s,
+    archived,
+    pinned,
+    unread,
+    folderId,
+  };
+}
+
+function summarize(items) {
+  let waiting = 0, running = 0, unread = 0;
+  for (const r of items) {
+    if (r.status === 'waiting') waiting++;
+    else if (r.status === 'running') running++;
+    if (r.unread) unread++;
+  }
+  return { waiting, running, unread };
+}
+
+function model(data, p, ui = {}, now = Date.now()) {
+  const terms = (ui.query || '').toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const filter = ui.filter || '';
+  const searching = terms.length > 0 || Boolean(filter);
+  const openedSet = ui.openedProjects || new Set();
+
+  const projectMap = new Map();
+  for (const pr of data.projects || []) {
+    projectMap.set(pr.id, {
+      id: pr.id,
+      defaultName: pr.name,
+      name: p.projectNames[pr.id] || pr.name,
+      customName: p.projectNames[pr.id] || null,
+      pinned: Boolean(p.projects[pr.id]?.pinnedAt),
+      pinnedAt: p.projects[pr.id]?.pinnedAt || 0,
+      isDefault: Boolean(pr.isDefault),
+      kind: pr.kind || 'project',
+    });
+  }
+  for (const r of data.rows) {
+    if (!projectMap.has(r.projectId)) {
+      projectMap.set(r.projectId, {
+        id: r.projectId,
+        defaultName: r.project,
+        name: p.projectNames[r.projectId] || r.project,
+        customName: p.projectNames[r.projectId] || null,
+        pinned: Boolean(p.projects[r.projectId]?.pinnedAt),
+        pinnedAt: p.projects[r.projectId]?.pinnedAt || 0,
+        isDefault: false,
+        kind: 'project',
+      });
+    }
+  }
+  const validProjectIds = new Set(projectMap.keys());
+  const all = data.rows.map(r => present(r, p, validProjectIds));
+
+  const activeRow = all.find(r => r.id === data.active);
+  const currentProjectId = activeRow?.projectId || data.activeProjectId || data.defaultProjectId || null;
+  for (const pr of projectMap.values()) pr.current = pr.id === currentProjectId;
+
+  const matches = r => {
+    if (filter && !(filter === 'unread' ? r.unread : r.status === filter)) return false;
+    if (!terms.length) return true;
+    const prName = projectMap.get(r.projectId)?.name || r.project;
+    const folderName = r.folderId ? p.folders[r.folderId]?.name || '' : '';
+    const hay = [r.title, r.original, r.project, prName, folderName].join(' ').toLowerCase();
+    return terms.every(t => hay.includes(t));
+  };
+
+  const archivedAll = all.filter(r => r.archived);
+  const liveAll = all.filter(r => !r.archived);
+  const byRecent = (a, b) => (b.updated || 0) - (a.updated || 0) || (b.created || 0) - (a.created || 0) || a.id.localeCompare(b.id);
+
+  // Archive view
+  if (ui.archive) {
+    const byProject = new Map();
+    for (const r of archivedAll) {
+      if (!matches(r)) continue;
+      if (!byProject.has(r.projectId)) byProject.set(r.projectId, []);
+      byProject.get(r.projectId).push(r);
+    }
+    const groups = [...byProject.entries()]
+      .map(([projectId, items]) => {
+        items.sort((a, b) => (b.meta.archivedAt || 0) - (a.meta.archivedAt || 0));
+        return { project: projectMap.get(projectId), items };
+      })
+      .sort((a, b) => (b.items[0].meta.archivedAt || 0) - (a.items[0].meta.archivedAt || 0));
+
+    const lines = [];
+    let count = 0;
+    groups.forEach((g, idx) => {
+      if (idx > 0) lines.push({ type: 'spacer', key: 'arch-spacer:' + g.project.id });
+      const k = 'archive:' + g.project.id;
+      const collapsed = !searching && Boolean(p.fold[k]);
+      lines.push({ type: 'archive-group', key: k, project: g.project, count: g.items.length, collapsed });
+      if (!collapsed) {
+        for (const row of g.items) {
+          lines.push({ type: 'session', key: 'session:archive:' + row.id, row, project: g.project, context: 'archive' });
+        }
+      }
+      count += g.items.length;
+    });
+    return { lines, projects: groups.map(g => g.project), hiddenProjects: [], archiveCount: archivedAll.length, count, orderKeys: [] };
+  }
+
+  const lines = [];
+  let matchedCount = 0;
+
+  // 1. Pinned section
+  const pinnedRows = liveAll
+    .filter(r => r.pinned && matches(r))
+    .sort((a, b) => (b.meta.pinnedAt || 0) - (a.meta.pinnedAt || 0));
+  if (pinnedRows.length) {
+    matchedCount += pinnedRows.length;
+    const k = 'pinned';
+    const collapsed = !searching && Boolean(p.fold[k]);
+    lines.push({ type: 'pinned-header', key: k, count: pinnedRows.length, collapsed, counts: summarize(pinnedRows) });
+    if (!collapsed) {
+      const limit = searching ? Infinity : ui.more?.[k] ?? PINNED_LIMIT;
+      const hidden = [];
+      pinnedRows.forEach((row, i) => {
+        if (i < limit || row.id === data.active || busy(row) || row.unread) {
+          lines.push({ type: 'session', key: 'session:pinned:' + row.id, row, project: projectMap.get(row.projectId), context: 'pinned' });
+        } else {
+          hidden.push(i);
+        }
+      });
+      if (hidden.length || limit > PINNED_LIMIT) {
+        lines.push({
+          type: 'more',
+          key: 'more:' + k,
+          moreKey: k,
+          amount: hidden.length,
+          next: hidden.length ? hidden[Math.min(SHOW_MORE_STEP - 1, hidden.length - 1)] + 1 : limit,
+          less: limit > PINNED_LIMIT,
+        });
+      }
+    }
+    lines.push({ type: 'spacer', key: 'pinned-spacer' });
+  }
+
+  const nonPinnedLive = liveAll.filter(r => !r.pinned);
+
+  // 2. Recent (Sort by date) mode
+  if (p.listMode === 'recent') {
+    const order = ['今天', '昨天', '过去 7 天', '更早'];
+    const buckets = new Map(order.map(b => [b, []]));
+    for (const r of nonPinnedLive) {
+      if (!matches(r)) continue;
+      matchedCount++;
+      buckets.get(dateBucket(r, now)).push(r);
+    }
+    let added = 0;
+    for (const label of order) {
+      const items = buckets.get(label);
+      if (!items.length) continue;
+      if (added++ > 0) lines.push({ type: 'spacer', key: 'recent-spacer:' + label });
+      items.sort((a, b) => Number(busy(b)) - Number(busy(a)) || (busy(a) ? (b.created || 0) - (a.created || 0) : byRecent(a, b)));
+      const k = 'recent:' + label;
+      const collapsed = !searching && Boolean(p.fold[k]);
+      lines.push({ type: 'recent-header', key: k, label, count: items.length, collapsed, counts: summarize(items) });
+      if (!collapsed) {
+        for (const row of items) {
+          lines.push({ type: 'session', key: 'session:recent:' + row.id, row, project: projectMap.get(row.projectId), context: 'recent' });
+        }
+      }
+    }
+    if (!searching) {
+      if (added > 0) lines.push({ type: 'spacer', key: 'footer-spacer' });
+      lines.push({ type: 'footer-open', key: 'footer-open' });
+      if (archivedAll.length > 0) lines.push({ type: 'footer-archived', key: 'footer-archived', count: archivedAll.length });
+    }
+    return { lines, projects: [...projectMap.values()], hiddenProjects: [], archiveCount: archivedAll.length, count: matchedCount, orderKeys: [] };
+  }
+
+  // 3. Project groups mode (strict Pi-Web visibility: live sessions / pinned / current / default / has folders / explicitly opened)
+  const sessionsByProject = new Map();
+  const archivedByProject = new Map();
+  for (const r of nonPinnedLive) {
+    if (!sessionsByProject.has(r.projectId)) sessionsByProject.set(r.projectId, []);
+    sessionsByProject.get(r.projectId).push(r);
+  }
+  for (const r of archivedAll) {
+    archivedByProject.set(r.projectId, (archivedByProject.get(r.projectId) || 0) + 1);
+  }
+
+  const visibleProjects = [];
+  const hiddenProjects = [];
+  for (const pr of projectMap.values()) {
+    const rawItems = sessionsByProject.get(pr.id) || [];
+    const matchedItems = rawItems.filter(matches);
+    const hasFolders = projectFolders(p, pr.id, false).length > 0;
+    const include = searching
+      ? matchedItems.length > 0
+      : rawItems.length > 0 || pr.pinned || pr.current || pr.isDefault || hasFolders || openedSet.has(pr.id);
+    if (!include) {
+      hiddenProjects.push(pr);
+      continue;
+    }
+    const latest = rawItems.reduce((m, r) => Math.max(m, r.updated || r.created || 0), 0);
+    visibleProjects.push({
+      ...pr,
+      allItems: rawItems,
+      items: matchedItems,
+      archivedCount: archivedByProject.get(pr.id) || 0,
+      latest,
+    });
+  }
+
+  const posMap = new Map(p.projectOrder.map((k, i) => [k, i]));
+  visibleProjects.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const pa = posMap.has(a.id) ? posMap.get(a.id) : -1;
+    const pb = posMap.has(b.id) ? posMap.get(b.id) : -1;
+    if (pa !== pb) return pa - pb;
+    if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+    if (a.pinned) return b.pinnedAt - a.pinnedAt;
+    return b.latest - a.latest || a.name.localeCompare(b.name);
+  });
+
+  visibleProjects.forEach((pr, idx) => {
+    if (idx > 0) lines.push({ type: 'spacer', key: 'group-spacer:' + pr.id });
+    matchedCount += pr.items.length;
+    const gk = 'group:' + pr.id;
+    const expanded = searching ? true : isGroupExpanded(p, pr.id, pr.current || pr.isDefault || pr.allItems.length > 0 || openedSet.has(pr.id));
+    const counts = summarize(pr.items);
+    lines.push({
+      type: 'group',
+      key: gk,
+      project: pr,
+      expanded,
+      count: pr.items.length,
+      counts,
+    });
+    if (!expanded) return;
+
+    const folders = projectFolders(p, pr.id, true);
+    const folderIds = new Set(folders.map(f => f.id));
+    const inFolder = new Map();
+    const ungrouped = [];
+    for (const r of pr.items) {
+      if (r.folderId && folderIds.has(r.folderId)) {
+        if (!inFolder.has(r.folderId)) inFolder.set(r.folderId, []);
+        inFolder.get(r.folderId).push(r);
+      } else {
+        ungrouped.push(r);
+      }
+    }
+    const activeFolders = folders.filter(f => {
+      const members = inFolder.get(f.id) || [];
+      if (searching) return members.length > 0;
+      return !f.archivedAt || members.length > 0;
+    });
+
+    const sortMembers = list => list.sort((a, b) => sessionSortKey(p, b) - sessionSortKey(p, a) || byRecent(a, b));
+    sortMembers(ungrouped);
+    for (const members of inFolder.values()) sortMembers(members);
+
+    if (!activeFolders.length && !ungrouped.length) {
+      lines.push({ type: 'empty', key: 'empty:' + pr.id, project: pr });
+      return;
+    }
+
+    const entries = [];
+    ungrouped.forEach((row, i) => entries.push({ kind: 'session', row, sortKey: sessionSortKey(p, row), i }));
+    activeFolders.forEach((folder, i) => {
+      const members = inFolder.get(folder.id) || [];
+      entries.push({ kind: 'folder', folder, members, sortKey: folderSortKey(p, folder, members), i: ungrouped.length + i });
+    });
+    entries.sort((a, b) => b.sortKey - a.sortKey || a.i - b.i);
+
+    const shownMore = ui.more?.[gk] ?? 0;
+    let sessSeen = 0, folderSeen = 0, overflow = 0, revealed = 0;
+    const visibleEntries = [];
+    for (const e of entries) {
+      const inBase = searching
+        ? true
+        : e.kind === 'session'
+          ? sessSeen++ < GROUP_LIMIT
+          : folderSeen++ < FOLDER_LIMIT;
+      const flagged =
+        !inBase &&
+        (e.kind === 'session'
+          ? e.row.id === data.active || busy(e.row) || e.row.unread
+          : e.members.some(m => m.id === data.active || busy(m) || m.unread));
+      if (inBase || flagged) {
+        visibleEntries.push(e);
+      } else {
+        if (overflow < shownMore) {
+          visibleEntries.push(e);
+          revealed++;
+        }
+        overflow++;
+      }
+    }
+
+    for (const e of visibleEntries) {
+      if (e.kind === 'session') {
+        lines.push({ type: 'session', key: 'session:group:' + e.row.id, row: e.row, project: pr, context: 'group', sortKey: e.sortKey });
+      } else {
+        const fk = 'folder:' + e.folder.id;
+        const fExpanded = searching ? true : isFolderExpanded(p, e.folder.id);
+        lines.push({
+          type: 'folder',
+          key: fk,
+          folder: e.folder,
+          project: pr,
+          members: e.members,
+          expanded: fExpanded,
+          counts: summarize(e.members),
+          sortKey: e.sortKey,
+        });
+        if (fExpanded) {
+          for (const row of e.members) {
+            lines.push({
+              type: 'session',
+              key: 'session:group:' + row.id,
+              row,
+              project: pr,
+              context: 'group',
+              folderId: e.folder.id,
+              sortKey: sessionSortKey(p, row),
+            });
+          }
+        }
+      }
+    }
+    const hiddenCount = overflow - revealed;
+    if (hiddenCount > 0 || shownMore > 0) {
+      lines.push({
+        type: 'more',
+        key: 'more:' + gk,
+        moreKey: gk,
+        amount: hiddenCount,
+        next: Math.min(overflow, shownMore + SHOW_MORE_STEP),
+        less: shownMore > 0,
+      });
+    }
+  });
+
+  if (!searching) {
+    if (visibleProjects.length > 0) lines.push({ type: 'spacer', key: 'footer-spacer' });
+    lines.push({ type: 'footer-open', key: 'footer-open' });
+    if (archivedAll.length > 0) lines.push({ type: 'footer-archived', key: 'footer-archived', count: archivedAll.length });
+  }
+
+  return {
+    lines,
+    projects: visibleProjects,
+    hiddenProjects,
+    archiveCount: archivedAll.length,
+    count: matchedCount,
+    orderKeys: visibleProjects.map(pr => pr.id),
+  };
+}
+
+
+
+const paths = {
+  search: 'M15 15l6 6 M17 10A7 7 0 1 1 3 10a7 7 0 0 1 14 0',
+  down: 'M6 9l6 6 6-6',
+  right: 'M9 6l6 6-6 6',
+  back: 'M20 12H4m7-7-7 7 7 7',
+  box: 'M3 4h18v4H3z M5 8v12h14V8 M10 12h4',
+  dots: 'M5 12h.1M12 12h.1M19 12h.1',
+  exit: 'M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5',
+  pin: 'M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z',
+  plus: 'M12 5v14M5 12h14',
+  folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  folderPlus: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M12 11v6M9 14h6',
+  clock: 'M12 6v6l4 2 M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z',
+  layers: 'M12 2L2 7l10 5 10-5-10-5z M2 17l10 5 10-5 M2 12l10 5 10-5',
+  pencil: 'M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
+  trash: 'M3 6h18 M8 6V4h8v2 M19 6l-1 14H6L5 6',
+  restore: 'M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5',
+  dot: 'M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0',
+  close: 'M18 6L6 18M6 6l12 12',
+};
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+function icon(name, cls = '') {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  if (cls) svg.setAttribute('class', cls);
+  const path = document.createElementNS(svg.namespaceURI, 'path');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('stroke-width', name === 'dots' ? 3.5 : name === 'down' || name === 'right' ? 2.4 : 1.8);
+  path.setAttribute('d', paths[name] || paths.dot);
+  svg.append(path);
+  svg.setAttribute('aria-hidden', 'true');
+  return svg;
+}
+
+function btn(name, fn, cls = '', ico) {
+  const b = el('button', cls);
+  b.type = 'button';
+  b.title = name;
+  b.setAttribute('aria-label', name);
+  if (ico) b.append(icon(ico));
+  if (!ico || cls !== 'ico') b.append(name);
+  if (fn) b.onclick = fn;
+  return b;
+}
+
+function stamp(t) {
+  if (!t) return '';
+  const m = Math.max(0, (Date.now() - t) / 60000);
+  if (m < 1) return '刚刚';
+  if (m < 60) return Math.floor(m) + '分钟';
+  if (m < 1440) return Math.floor(m / 60) + '小时';
+  const d = new Date(t);
+  return m < 10080 ? Math.floor(m / 1440) + '天' : `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function newId() {
+  return 'f-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+}
+
+function sidebar(root, css, opt) {
+  const { storageKey: key } = opt;
+  let p = key ? decode(localStorage.getItem(key)) : initial();
+  let data = opt.data;
+  let pendingData = null;
+  let tree, menu, toast, toastId, raf = 0, drag = null, disposed = false, navigating = false, lastScrollTop = 0;
+  let renaming = null; // { kind: 'folder'|'project'|'session', id, value, defaultName? }
+  let picked = null; // { projectId, ids: Set<string>, anchorId }
+  const openedProjects = new Set();
+  const ui = { query: '', filter: '', more: {}, archive: false, searchOpen: false, openedProjects };
+
+  const style = el('style', '', css);
+  const panel = el('section', 'asm');
+  const toolbar = el('div', 'toolbar');
+  const bar = el('div', 'bar');
+  const selBar = el('div', 'sel-bar');
+  const query = el('input');
+  const filter = el('select');
+  const closeSearchBtn = btn('关闭搜索', () => closeSearch(), 'ico', 'close');
+  const scroller = el('div', 'scroll');
+  const spacer = el('div', 'spacer');
+
+  bar.hidden = true;
+  selBar.hidden = true;
+  root.append(style, panel);
+  panel.append(toolbar, bar, selBar, scroller);
+  scroller.append(spacer);
+  bar.append(icon('search'), query, filter, closeSearchBtn);
+
+  panel.setAttribute('aria-label', 'ASM 会话管理');
+  query.type = 'search';
+  query.placeholder = '搜索会话或分组…';
+  query.setAttribute('aria-label', query.placeholder);
+  filter.setAttribute('aria-label', '筛选状态');
+  for (const [id, text] of Object.entries({ '': '全部', running: '运行中', waiting: '等输入', unread: '未读', error: '异常' })) {
+    const o = el('option', '', text);
+    o.value = id;
+    filter.append(o);
+  }
+
+  function cancelMenu() {
+    menu?.remove();
+    menu = null;
+  }
+
+  function clearPick() {
+    if (!picked) return;
+    picked = null;
+    updateSelBar();
+    draw(true);
+  }
+
+  function openSearch() {
+    ui.searchOpen = true;
+    bar.hidden = false;
+    controlsSig = '';
+    renderChrome();
+    queueMicrotask(() => {
+      query.focus();
+      query.select();
+    });
+  }
+
+  function closeSearch() {
+    ui.searchOpen = false;
+    bar.hidden = true;
+    query.value = ui.query = '';
+    filter.value = ui.filter = '';
+    scroller.scrollTop = 0;
+    controlsSig = '';
+    refresh();
+  }
+
+  function tip(msg, undo) {
+    clearTimeout(toastId);
+    toast?.remove();
+    toast = el('div', 'hint');
+    toast.setAttribute('role', 'status');
+    toast.append(el('span', 'name', msg));
+    if (undo) {
+      toast.append(
+        btn('撤销', () => {
+          toast.remove();
+          undo();
+        })
+      );
+    }
+    panel.append(toast);
+    toastId = setTimeout(() => toast?.remove(), 4800);
+  }
+
+  function apply(a) {
+    const run = () => {
+      if (disposed) return false;
+      const next = key ? decode(localStorage.getItem(key)) : structuredClone(p);
+      if (a.row) {
+        const fresh = data.rows.find(r => r.id === a.row.id);
+        if (!fresh) throw Error('会话已变更');
+        a.row = fresh;
+      }
+      const changed = action(next, a);
+      if (changed === false) return false;
+      if (key) localStorage.setItem(key, JSON.stringify(next));
+      p = next;
+      if (!renaming) refresh();
+      return true;
+    };
+    return Promise.resolve()
+      .then(() => (key && navigator.locks ? navigator.locks.request(key, run) : run()))
+      .catch(e => {
+        tip('未保存：' + e.message);
+        return false;
+      });
+  }
+
+  function storage(e) {
+    if (e.key === key) {
+      try {
+        p = decode(e.newValue);
+        if (!renaming) refresh();
+      } catch {
+        opt.exit();
+      }
+    }
+  }
+  if (key) window.addEventListener('storage', storage);
+
+  function resetFilters() {
+    query.value = ui.query = filter.value = ui.filter = '';
+    ui.searchOpen = false;
+    bar.hidden = true;
+    scroller.scrollTop = 0;
+    cancelMenu();
+  }
+
+  query.oninput = () => {
+    ui.query = query.value;
+    scroller.scrollTop = 0;
+    refresh();
+  };
+  filter.onchange = () => {
+    ui.filter = filter.value;
+    scroller.scrollTop = 0;
+    refresh();
+  };
+
+  function archiveMode(value, focusProjectId = null) {
+    resetFilters();
+    clearPick();
+    ui.archive = value;
+    controlsSig = '';
+    if (value && focusProjectId) {
+      apply({ kind: 'set-fold', key: 'archive:' + focusProjectId, closed: false });
+    }
+    refresh();
+  }
+
+  function updateSelBar() {
+    if (!picked || picked.ids.size < 2) {
+      selBar.hidden = true;
+      selBar.replaceChildren();
+      return;
+    }
+    selBar.hidden = false;
+    const acts = el('div', '');
+    acts.style.display = 'flex';
+    acts.style.gap = '4px';
+    acts.append(
+      btn('新建分组', () => {
+        const ids = [...picked.ids];
+        const pid = picked.projectId;
+        clearPick();
+        createFolder(pid, ids);
+      }),
+      btn('取消', clearPick)
+    );
+    selBar.replaceChildren(el('span', '', `已选 ${picked.ids.size} 个会话`), acts);
+  }
+
+  function createFolder(projectId, ids = []) {
+    const id = newId();
+    apply({ kind: 'create-folder', id, projectId, name: '新分组', ids }).then(ok => {
+      if (!ok) return;
+      renaming = { kind: 'folder', id, value: '新分组' };
+      refresh();
+      revealKey('folder:' + id);
+    });
+  }
+
+  function endRename() {
+    renaming = null;
+    if (pendingData) {
+      data = pendingData;
+      pendingData = null;
+    }
+    refresh();
+  }
+
+  function openProjectsPopup(anchorPoint) {
+    const entries = [];
+    const actions = opt.projectActions || [];
+    for (const it of actions) {
+      entries.push({
+        label: it.label,
+        note: it.tooltip || undefined,
+        icon: 'folderPlus',
+        disabled: it.disabled,
+        onClick: () => {
+          try {
+            it.onClick();
+          } catch {
+            tip('无法打开新建项目窗口');
+          }
+        },
+      });
+    }
+    const hidden = tree.hiddenProjects || [];
+    if (hidden.length) {
+      if (entries.length) entries.push({ sep: true });
+      entries.push({ heading: '打开已有项目' });
+      for (const pr of hidden) {
+        entries.push({
+          label: pr.name,
+          icon: 'folder',
+          onClick: () => {
+            openedProjects.add(pr.id);
+            apply({ kind: 'set-fold', key: 'group:' + pr.id, closed: false }).then(() => {
+              refresh();
+              revealKey('group:' + pr.id);
+            });
+          },
+        });
+      }
+    }
+    if (!entries.length) {
+      tip('当前窗口未检测到原生新建项目入口');
+      return;
+    }
+    popupAt(anchorPoint, entries);
+  }
+
+  let controlsSig = '';
+  function renderChrome() {
+    const sig = [ui.archive, tree.archiveCount, p.listMode, ui.searchOpen].join(':');
+    if (controlsSig === sig) return;
+    controlsSig = sig;
+    toolbar.replaceChildren();
+    if (ui.archive) {
+      toolbar.append(
+        btn('返回', () => archiveMode(false), 'ico', 'back'),
+        el('span', 'grow', `已归档 · ${tree.archiveCount}`)
+      );
+    } else {
+      toolbar.append(el('span', 'toolbar-label', p.listMode === 'recent' ? '按日期排序' : '会话'));
+      if (opt.newInProject) {
+        toolbar.append(btn('新建会话', () => opt.newInProject(data.defaultProjectId), 'ico', 'plus'));
+      }
+      toolbar.append(
+        btn(
+          ui.searchOpen ? '关闭搜索' : '搜索会话',
+          () => (ui.searchOpen ? closeSearch() : openSearch()),
+          'ico' + (ui.searchOpen ? ' on' : ''),
+          'search'
+        )
+      );
+      const isRecent = p.listMode === 'recent';
+      toolbar.append(
+        btn(
+          isRecent ? '按项目分组' : '按日期排序',
+          () => {
+            clearPick();
+            apply({ kind: 'list-mode', value: isRecent ? 'project' : 'recent' });
+          },
+          'ico' + (isRecent ? ' on' : ''),
+          isRecent ? 'layers' : 'clock'
+        )
+      );
+    }
+
+    toolbar.append(
+      btn(
+        '更多选项',
+        e => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const projectIds = tree.projects.map(pr => pr.id);
+          popupAt({ top: rect.bottom + 2, right: 6 }, [
+            { label: '定位当前会话', icon: 'search', onClick: locate },
+            { label: '展开全部项目', icon: 'down', disabled: ui.archive || p.listMode !== 'project', onClick: () => apply({ kind: 'set-all-groups', projectIds, closed: false }) },
+            { label: '折叠全部项目', icon: 'right', disabled: ui.archive || p.listMode !== 'project', onClick: () => apply({ kind: 'set-all-groups', projectIds, closed: true }) },
+            { sep: true },
+            { label: '打开 / 新建项目…', icon: 'folderPlus', onClick: () => openProjectsPopup({ top: rect.bottom + 2, right: 6 }) },
+            { label: opt.exitName, icon: 'exit', onClick: opt.exit },
+          ]);
+        },
+        'ico',
+        'dots'
+      )
+    );
+  }
+
+  function popupAt(anchor, entries) {
+    cancelMenu();
+    lastScrollTop = scroller.scrollTop;
+    menu = el('div', 'menu');
+    menu.setAttribute('role', 'menu');
+    panel.append(menu);
+    const pr = panel.getBoundingClientRect();
+    for (const item of entries) {
+      if (item.sep) {
+        menu.append(el('hr'));
+        continue;
+      }
+      if (item.heading) {
+        menu.append(el('div', 'menu-head', item.heading));
+        continue;
+      }
+      const b = el('button', item.danger ? 'danger' : '');
+      b.type = 'button';
+      b.disabled = Boolean(item.disabled);
+      const row = el('span', 'm-row');
+      if (item.icon) row.append(icon(item.icon));
+      row.append(el('span', 'name', item.label));
+      b.append(row);
+      if (item.note) b.append(el('span', 'm-note', item.note));
+      b.onclick = ev => {
+        ev.stopPropagation();
+        cancelMenu();
+        item.onClick?.(ev);
+      };
+      menu.append(b);
+    }
+    const desiredTop = (anchor.top ?? pr.top + 32) - pr.top;
+    const clampedTop = Math.max(4, Math.min(desiredTop, pr.height - menu.offsetHeight - 6));
+    menu.style.top = clampedTop + 'px';
+    if (anchor.x !== undefined) {
+      const desiredLeft = anchor.x - pr.left;
+      const clampedLeft = Math.max(6, Math.min(desiredLeft, pr.width - menu.offsetWidth - 6));
+      menu.style.left = clampedLeft + 'px';
+    } else {
+      menu.style.right = (anchor.right ?? 6) + 'px';
+    }
+    menu.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
+  }
+
+  function popupFromEvent(e, entries) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.type === 'contextmenu') {
+      popupAt({ top: e.clientY, x: e.clientX }, entries);
+    } else {
+      const rect = e.currentTarget.getBoundingClientRect();
+      popupAt({ top: rect.bottom + 2, right: 6 }, entries);
+    }
+  }
+
+  panel.addEventListener('pointerdown', e => {
+    if (menu && !menu.contains(e.target)) cancelMenu();
+  });
+  panel.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      e.stopPropagation();
+      openSearch();
+      return;
+    }
+    e.stopPropagation();
+    if (e.key === 'Escape') {
+      if (renaming) {
+        endRename();
+      } else if (menu) {
+        cancelMenu();
+      } else if (picked) {
+        clearPick();
+      } else if (ui.searchOpen || ui.query || ui.filter) {
+        closeSearch();
+      } else if (ui.archive) {
+        archiveMode(false);
+      } else {
+        opt.exit();
+      }
+    }
+  });
+  panel.addEventListener('contextmenu', e => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+
+  function archiveRows(rows, labelText) {
+    const valid = rows.filter(r => !busy(r) && r.status !== 'unknown');
+    if (!valid.length) return;
+    const snap = snapshotSessions(p, valid.map(r => r.id));
+    apply({ kind: 'archive', rows: valid }).then(ok => {
+      if (ok) {
+        tip(labelText || `已归档 ${valid.length} 个会话`, () => apply({ kind: 'restore-snapshot', snapshot: snap }));
+      }
+    });
+  }
+
+  function archiveFolder(folder, members) {
+    const valid = members.filter(r => !busy(r) && r.status !== 'unknown');
+    const snap = snapshotSessions(p, valid.map(r => r.id));
+    apply({ kind: 'archive-folder', folderId: folder.id, rows: valid }).then(ok => {
+      if (ok) {
+        tip(`已归档分组「${folder.name}」`, () => apply({ kind: 'restore-snapshot', snapshot: snap, folderId: folder.id }));
+      }
+    });
+  }
+
+  function renderInlineRename(initialValue, onCommit) {
+    const form = el('form', 'inline-edit');
+    const input = el('input');
+    input.value = initialValue;
+    input.maxLength = 140;
+    let done = false;
+    const finish = save => {
+      if (done) return;
+      done = true;
+      renaming = null;
+      if (save) {
+        Promise.resolve(onCommit(input.value)).finally(() => {
+          if (pendingData) {
+            data = pendingData;
+            pendingData = null;
+          }
+          refresh();
+        });
+      } else {
+        endRename();
+      }
+    };
+    form.onsubmit = ev => {
+      ev.preventDefault();
+      finish(true);
+    };
+    input.onkeydown = ev => {
+      ev.stopPropagation();
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        finish(false);
+      }
+    };
+    input.onblur = () => finish(true);
+    form.append(input);
+    queueMicrotask(() => {
+      if (!done && input.isConnected) {
+        input.focus();
+        input.select();
+      }
+    });
+    return form;
+  }
+
+  function allAvailableFolders(preferredProjectId) {
+    const own = projectFolders(p, preferredProjectId, false).map(f => ({ ...f, own: true }));
+    const others = [];
+    for (const pr of tree.projects || []) {
+      if (pr.id === preferredProjectId) continue;
+      for (const f of projectFolders(p, pr.id, false)) {
+        others.push({ ...f, own: false, projectName: pr.name });
+      }
+    }
+    return [...own, ...others];
+  }
+
+  function sessionFolderEntries(row, ids) {
+    const items = [{ sep: true }];
+    for (const f of allAvailableFolders(row.projectId)) {
+      if (ids.every(id => folderOfSession(p, id) === f.id)) continue;
+      items.push({
+        label: f.own ? `移到分组「${f.name}」` : `移到「${f.projectName} / ${f.name}」`,
+        icon: 'folder',
+        onClick: () => {
+          apply({ kind: 'move-to-folder', ids, folderId: f.id, expand: true });
+          clearPick();
+        },
+      });
+    }
+    items.push({
+      label: ids.length > 1 ? `用所选 ${ids.length} 个会话新建分组` : '移到新分组',
+      icon: 'folderPlus',
+      onClick: () => {
+        createFolder(row.projectId, ids);
+        clearPick();
+      },
+    });
+    if (ids.some(id => folderOfSession(p, id) !== undefined)) {
+      items.push({
+        label: '移出分组',
+        icon: 'restore',
+        onClick: () => {
+          apply({ kind: 'move-to-folder', ids, folderId: null, projectId: row.projectId });
+          clearPick();
+        },
+      });
+    }
+    return items;
+  }
+
+  function openSessionMenu(e, row) {
+    if (picked && picked.ids.size > 1 && picked.ids.has(row.id) && picked.projectId === row.projectId) {
+      const ids = [...picked.ids];
+      popupFromEvent(e, [
+        ...sessionFolderEntries(row, ids).slice(1),
+        { sep: true },
+        { label: '取消多选', icon: 'back', onClick: clearPick },
+      ]);
+      return;
+    }
+    const entries = [
+      { label: row.pinned ? '取消置顶' : '置顶', icon: 'pin', onClick: () => apply({ kind: 'pin', row }) },
+      {
+        label: '重命名',
+        icon: 'pencil',
+        onClick: () => {
+          renaming = { kind: 'session', id: row.id, value: row.title };
+          refresh();
+        },
+      },
+    ];
+    if (!row.archived) {
+      entries.push({
+        label: row.unread ? '标为已读' : '标为未读',
+        icon: 'dot',
+        onClick: () => apply({ kind: row.unread ? 'read' : 'unread', row }),
+      });
+    }
+    entries.push({
+      label: row.archived ? '取消归档' : '归档',
+      icon: row.archived ? 'restore' : 'box',
+      disabled: !row.archived && (busy(row) || row.status === 'unknown'),
+      onClick: () => (row.archived ? apply({ kind: 'unarchive', row }) : archiveRows([row], `已归档「${row.title.slice(0, 18)}」`)),
+    });
+    if (!row.archived) entries.push(...sessionFolderEntries(row, [row.id]));
+    popupFromEvent(e, entries);
+  }
+
+  function openFolderMenu(e, folder, project, members) {
+    popupFromEvent(e, [
+      {
+        label: '重命名分组…',
+        icon: 'pencil',
+        onClick: () => {
+          renaming = { kind: 'folder', id: folder.id, value: folder.name };
+          refresh();
+        },
+      },
+      {
+        label: `在「${folder.name}」新建会话`,
+        icon: 'plus',
+        disabled: !opt.newInFolder,
+        onClick: () => opt.newInFolder(project.id, folder.id),
+      },
+      {
+        label: '归档分组',
+        note: '分组内的会话一并归档',
+        icon: 'box',
+        onClick: () => archiveFolder(folder, members),
+      },
+      { sep: true },
+      {
+        label: '删除分组',
+        note: '会话保留在项目中',
+        icon: 'trash',
+        danger: true,
+        onClick: () => apply({ kind: 'delete-folder', folderId: folder.id }),
+      },
+    ]);
+  }
+
+  function openGroupMenu(e, project) {
+    const band = tree.projects.filter(pr => pr.pinned === project.pinned);
+    const idx = band.indexOf(project);
+    const projectIds = tree.projects.map(pr => pr.id);
+    const cutoff = Date.now() - SEVEN_DAYS_MS;
+    const archivable = (project.allItems || []).filter(r => !busy(r) && r.status !== 'unknown' && !r.pinned && !r.unread && r.id !== data.active);
+    const older = archivable.filter(r => (r.updated || 0) < cutoff);
+
+    const entries = [
+      { label: project.pinned ? '取消置顶项目' : '置顶项目', icon: 'pin', onClick: () => apply({ kind: 'pin-project', projectId: project.id }) },
+      {
+        label: '重命名…',
+        icon: 'pencil',
+        onClick: () => {
+          renaming = { kind: 'project', id: project.id, value: project.name, defaultName: project.defaultName };
+          refresh();
+        },
+      },
+    ];
+    if (project.customName) {
+      entries.push({
+        label: '恢复默认名称',
+        icon: 'restore',
+        onClick: () => apply({ kind: 'rename-project', projectId: project.id, value: '', defaultName: project.defaultName }),
+      });
+    }
+    entries.push(
+      { label: '新建分组', icon: 'folderPlus', onClick: () => createFolder(project.id) },
+      { sep: true },
+      { label: '上移', icon: 'down', disabled: idx <= 0, onClick: () => apply({ kind: 'move-project', projectId: project.id, anchorId: band[idx - 1].id, after: false }) },
+      { label: '下移', icon: 'right', disabled: idx < 0 || idx >= band.length - 1, onClick: () => apply({ kind: 'move-project', projectId: project.id, anchorId: band[idx + 1].id, after: true }) },
+      { label: '折叠其他项目', icon: 'right', onClick: () => apply({ kind: 'set-all-groups', projectIds, closed: true, keepOpenId: project.id }) },
+      { label: '展开全部项目', icon: 'down', onClick: () => apply({ kind: 'set-all-groups', projectIds, closed: false }) },
+      { sep: true },
+      { label: `归档 7 天前的会话 · ${older.length}`, icon: 'box', disabled: !older.length, onClick: () => archiveRows(older) },
+      { label: `归档全部会话 · ${archivable.length}`, icon: 'box', disabled: !archivable.length, onClick: () => archiveRows(archivable) }
+    );
+    if (project.archivedCount > 0) {
+      entries.push({ label: `查看已归档 · ${project.archivedCount}`, icon: 'box', onClick: () => archiveMode(true, project.id) });
+    }
+    popupFromEvent(e, entries);
+  }
+
+  function tag(kind, n = '') {
+    const b = el('span', 'tag ' + kind, n ? String(n) : '');
+    b.title = statusNames[kind];
+    b.setAttribute('aria-label', b.title);
+    return b;
+  }
+
+  function renderSummaryDots(counts) {
+    const wrap = el('div', 'summary');
+    if (counts.waiting) wrap.append(tag('waiting', counts.waiting));
+    if (counts.running) wrap.append(tag('running', counts.running));
+    if (counts.unread) wrap.append(tag('unread', counts.unread));
+    return wrap;
+  }
+
+  function handlePickClick(ev, row) {
+    if (ui.archive || p.listMode !== 'project') return false;
+    if (!(ev.ctrlKey || ev.metaKey || ev.shiftKey)) return false;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (!picked || picked.projectId !== row.projectId) {
+      picked = { projectId: row.projectId, ids: new Set([row.id]), anchorId: row.id };
+    } else if (ev.shiftKey && picked.anchorId) {
+      const visibleIds = tree.lines
+        .filter(l => l.type === 'session' && l.context === 'group' && l.project.id === row.projectId)
+        .map(l => l.row.id);
+      const a = visibleIds.indexOf(picked.anchorId);
+      const b = visibleIds.indexOf(row.id);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        for (let i = lo; i <= hi; i++) picked.ids.add(visibleIds[i]);
+      } else {
+        picked.ids.add(row.id);
+      }
+    } else {
+      if (picked.ids.has(row.id)) picked.ids.delete(row.id);
+      else picked.ids.add(row.id);
+      picked.anchorId = row.id;
+      if (!picked.ids.size) picked = null;
+    }
+    updateSelBar();
+    draw(true);
+    return true;
+  }
+
+  function clearDropClasses(node) {
+    node.classList.remove('drop-before', 'drop-after', 'drop-into');
+  }
+
+  // Exact Pi-Web handleDropSessions / handleMoveFolder rank calculation (excluding dragged items).
+  function computeDropRanks(targetLine, after, draggedIds, isFolderDrag = false) {
+    const projectId = targetLine.project.id;
+    const folderId = targetLine.type === 'session' ? targetLine.folderId || null : null;
+    const draggedSet = new Set(draggedIds);
+    const siblings = tree.lines.filter(l => {
+      if (l.project?.id !== projectId) return false;
+      if (isFolderDrag) {
+        return (l.type === 'folder' && !draggedSet.has(l.folder.id)) || (l.type === 'session' && l.context === 'group' && !l.folderId);
+      }
+      if (folderId === null) {
+        return l.type === 'folder' || (l.type === 'session' && l.context === 'group' && !l.folderId && !draggedSet.has(l.row.id));
+      }
+      return l.type === 'session' && l.context === 'group' && l.folderId === folderId && !draggedSet.has(l.row.id);
+    });
+    const idx = siblings.findIndex(l => l.key === targetLine.key);
+    if (idx < 0) return null;
+    const step = 1000;
+    const count = draggedIds.length;
+    const span = step * (count + 1);
+    const targetKey = Number.isFinite(targetLine.sortKey) ? targetLine.sortKey : Date.now();
+    let high, low;
+    if (!after) {
+      const prev = siblings[idx - 1];
+      high = prev && Number.isFinite(prev.sortKey) ? prev.sortKey : Math.max(targetKey + 1, Math.min(targetKey + span, Date.now()));
+      low = targetKey;
+    } else {
+      const next = siblings[idx + 1];
+      high = targetKey;
+      low = next && Number.isFinite(next.sortKey) ? next.sortKey : targetKey - span;
+    }
+    if (!(high > low)) high = low + span;
+    return draggedIds.map((_, i) => high - ((i + 1) * (high - low)) / (count + 1));
+  }
+
+  function renderSession(line) {
+    const { row, project, context, folderId } = line;
+    const selected = row.id === data.active;
+    const isPicked = Boolean(picked?.ids.has(row.id));
+    const n = el(
+      'div',
+      'line' + (selected ? ' current' : '') + (isPicked ? ' picked' : '') + (folderId ? ' in-folder' : '')
+    );
+
+    if (renaming?.kind === 'session' && renaming.id === row.id) {
+      n.append(renderInlineRename(renaming.value, val => apply({ kind: 'rename-session', row, value: val })));
+      return n;
+    }
+
+    const b = el('button', 'choice');
+    b.type = 'button';
+    b.title = `${row.title}\n${project?.name || row.project}${row.updated ? ' · ' + new Date(row.updated).toLocaleString() : ''}`;
+    b.setAttribute('aria-label', row.title);
+    if (selected) b.setAttribute('aria-current', 'true');
+    b.onclick = async ev => {
+      if (handlePickClick(ev, row)) return;
+      clearPick();
+      if (navigating) return;
+      navigating = true;
+      try {
+        await opt.open(row.id);
+        if (row.unread) await apply({ kind: 'read', row });
+      } catch {
+        opt.exit();
+      } finally {
+        navigating = false;
+      }
+    };
+    b.append(el('span', 'name', row.title));
+    const status = row.status === 'idle' ? (row.unread ? 'unread' : '') : row.status;
+    if (status) {
+      const t = tag(status);
+      if (status === 'running' || status === 'waiting') t.classList.add('meta', 'keep-running');
+      b.append(t);
+    } else {
+      b.append(el('span', 'meta', context === 'pinned' || context === 'recent' ? project?.name || row.project : stamp(row.updated)));
+    }
+
+    const acts = el('div', 'actions');
+    acts.append(btn('会话操作', ev => openSessionMenu(ev, row), 'ico', 'dots'));
+    if (!busy(row) && row.status !== 'unknown') {
+      acts.append(
+        btn(
+          row.archived ? '取消归档' : '归档',
+          ev => {
+            ev.stopPropagation();
+            if (row.archived) apply({ kind: 'unarchive', row });
+            else archiveRows([row], `已归档「${row.title.slice(0, 18)}」`);
+          },
+          'ico',
+          row.archived ? 'restore' : 'box'
+        )
+      );
+    }
+    n.append(b, acts);
+    n.oncontextmenu = ev => openSessionMenu(ev, row);
+
+    if (context === 'group' && !ui.archive && p.listMode === 'project') {
+      n.draggable = true;
+      n.ondragstart = ev => {
+        const ids = picked && picked.projectId === project.id && picked.ids.has(row.id) ? [...picked.ids] : [row.id];
+        drag = { kind: 'sessions', ids, projectId: project.id };
+        ev.dataTransfer.effectAllowed = 'move';
+        ev.dataTransfer.setData('text/plain', ids.join(','));
+      };
+      n.ondragover = ev => {
+        if (!drag) return;
+        if (drag.kind === 'sessions' && drag.ids.includes(row.id)) return;
+        if (drag.kind === 'folder' && (drag.projectId !== project.id || folderId)) return;
+        if (drag.kind === 'project') return;
+        ev.preventDefault();
+        const after = ev.clientY > n.getBoundingClientRect().top + 14;
+        n.classList.toggle('drop-before', !after);
+        n.classList.toggle('drop-after', after);
+      };
+      n.ondragleave = ev => {
+        if (!n.contains(ev.relatedTarget)) clearDropClasses(n);
+      };
+      n.ondragend = () => {
+        drag = null;
+      };
+      n.ondrop = ev => {
+        if (!drag || drag.kind === 'project') return;
+        ev.preventDefault();
+        const after = n.classList.contains('drop-after');
+        clearDropClasses(n);
+        if (drag.kind === 'sessions') {
+          const ranks = computeDropRanks(line, after, drag.ids, false);
+          apply({ kind: 'place-sessions', ids: drag.ids, folderId: folderId || null, projectId: project.id, ranks });
+          clearPick();
+        } else if (drag.kind === 'folder' && drag.projectId === project.id && !folderId) {
+          const ranks = computeDropRanks(line, after, [drag.folderId], true);
+          if (ranks) apply({ kind: 'move-folder', folderId: drag.folderId, rank: ranks[0] });
+        }
+        drag = null;
+      };
+    }
+    return n;
+  }
+
+  function renderFolder(line) {
+    const { folder, project, members, expanded, counts } = line;
+    const n = el('div', 'folder');
+
+    if (renaming?.kind === 'folder' && renaming.id === folder.id) {
+      n.append(renderInlineRename(renaming.value, val => apply({ kind: 'rename-folder', folderId: folder.id, value: val })));
+      return n;
+    }
+
+    const b = el('button', 'choice');
+    b.type = 'button';
+    b.title = folder.name;
+    b.setAttribute('aria-label', folder.name);
+    b.setAttribute('aria-expanded', String(expanded));
+    b.onclick = () => {
+      if (ui.query || ui.filter) {
+        tip('清除筛选后可折叠');
+        return;
+      }
+      apply({ kind: 'fold', key: 'folder:' + folder.id, defaultClosed: true });
+    };
+    // Exact Pi-Web look: chevron + folder name + dim count right next to name (no folder icon!)
+    b.append(icon(expanded ? 'down' : 'right', 'chev'), el('span', 'name', folder.name), el('span', 'f-count', String(members.length)));
+    n.append(b);
+    if (!expanded) n.append(renderSummaryDots(counts));
+
+    const acts = el('div', 'actions');
+    if (opt.newInFolder) {
+      acts.append(
+        btn(`在「${folder.name}」新建会话`, ev => {
+          ev.stopPropagation();
+          opt.newInFolder(project.id, folder.id);
+        }, 'ico', 'plus')
+      );
+    }
+    acts.append(btn('分组操作', ev => openFolderMenu(ev, folder, project, members), 'ico', 'dots'));
+    n.append(acts);
+    n.oncontextmenu = ev => openFolderMenu(ev, folder, project, members);
+
+    n.draggable = true;
+    n.ondragstart = ev => {
+      drag = { kind: 'folder', folderId: folder.id, projectId: project.id };
+      ev.dataTransfer.effectAllowed = 'move';
+      ev.dataTransfer.setData('text/plain', folder.id);
+    };
+    n.ondragover = ev => {
+      if (!drag || drag.kind === 'project') return;
+      if (drag.kind === 'folder' && (drag.folderId === folder.id || drag.projectId !== project.id)) return;
+      ev.preventDefault();
+      if (drag.kind === 'sessions') {
+        clearDropClasses(n);
+        n.classList.add('drop-into');
+      } else if (drag.kind === 'folder') {
+        const after = ev.clientY > n.getBoundingClientRect().top + 14;
+        n.classList.toggle('drop-before', !after);
+        n.classList.toggle('drop-after', after);
+      }
+    };
+    n.ondragleave = ev => {
+      if (!n.contains(ev.relatedTarget)) clearDropClasses(n);
+    };
+    n.ondragend = () => {
+      drag = null;
+    };
+    n.ondrop = ev => {
+      if (!drag || drag.kind === 'project') return;
+      ev.preventDefault();
+      const after = n.classList.contains('drop-after');
+      clearDropClasses(n);
+      if (drag.kind === 'sessions') {
+        apply({ kind: 'place-sessions', ids: drag.ids, folderId: folder.id, expand: true });
+        clearPick();
+      } else if (drag.kind === 'folder' && drag.folderId !== folder.id && drag.projectId === project.id) {
+        const ranks = computeDropRanks(line, after, [drag.folderId], true);
+        if (ranks) apply({ kind: 'move-folder', folderId: drag.folderId, rank: ranks[0] });
+      }
+      drag = null;
+    };
+    return n;
+  }
+
+  function renderGroup(line) {
+    const { project, expanded, counts } = line;
+    const n = el('div', 'group' + (project.current ? ' current' : ''));
+
+    if (renaming?.kind === 'project' && renaming.id === project.id) {
+      n.append(
+        renderInlineRename(renaming.value, val =>
+          apply({ kind: 'rename-project', projectId: project.id, value: val, defaultName: project.defaultName })
+        )
+      );
+      return n;
+    }
+
+    const b = el('button', 'choice');
+    b.type = 'button';
+    b.title = project.name + (project.isDefault ? '（默认工作目录）' : '');
+    b.setAttribute('aria-label', project.name);
+    b.setAttribute('aria-expanded', String(expanded));
+    b.onclick = ev => {
+      if (ui.query || ui.filter) {
+        tip('清除筛选后可折叠');
+        return;
+      }
+      delete ui.more['group:' + project.id];
+      if (ev.altKey) {
+        apply({ kind: 'set-all-groups', projectIds: tree.projects.map(pr => pr.id), closed: expanded });
+      } else {
+        apply({ kind: 'set-fold', key: 'group:' + project.id, closed: expanded });
+      }
+    };
+    // Exact Pi-Web look: chevron + project name (+ pin icon if pinned), NO total count clutter!
+    b.append(icon(expanded ? 'down' : 'right', 'chev'), el('span', 'name', project.name));
+    if (project.pinned) b.append(icon('pin', 'pin-mark'));
+    n.append(b);
+    if (!expanded) n.append(renderSummaryDots(counts));
+
+    const acts = el('div', 'actions');
+    if (opt.newInProject) {
+      acts.append(
+        btn(`在「${project.name}」新建会话`, ev => {
+          ev.stopPropagation();
+          opt.newInProject(project.id);
+        }, 'ico', 'plus')
+      );
+    }
+    acts.append(btn('项目操作', ev => openGroupMenu(ev, project), 'ico', 'dots'));
+    n.append(acts);
+    n.oncontextmenu = ev => openGroupMenu(ev, project);
+
+    n.draggable = true;
+    n.ondragstart = ev => {
+      drag = { kind: 'project', projectId: project.id, pinned: project.pinned };
+      ev.dataTransfer.effectAllowed = 'move';
+      ev.dataTransfer.setData('text/plain', project.id);
+    };
+    n.ondragover = ev => {
+      if (!drag) return;
+      if (drag.kind === 'project' && drag.projectId !== project.id && drag.pinned === project.pinned) {
+        ev.preventDefault();
+        const after = ev.clientY > n.getBoundingClientRect().top + 14;
+        n.classList.toggle('drop-before', !after);
+        n.classList.toggle('drop-after', after);
+      } else if (drag.kind === 'sessions') {
+        ev.preventDefault();
+        clearDropClasses(n);
+        n.classList.add('drop-into');
+      }
+    };
+    n.ondragleave = ev => {
+      if (!n.contains(ev.relatedTarget)) clearDropClasses(n);
+    };
+    n.ondragend = () => {
+      drag = null;
+    };
+    n.ondrop = ev => {
+      if (!drag) return;
+      ev.preventDefault();
+      const after = n.classList.contains('drop-after');
+      clearDropClasses(n);
+      if (drag.kind === 'project' && drag.projectId !== project.id && drag.pinned === project.pinned) {
+        apply({ kind: 'move-project', projectId: drag.projectId, anchorId: project.id, after });
+      } else if (drag.kind === 'sessions') {
+        apply({ kind: 'place-sessions', ids: drag.ids, folderId: null, projectId: project.id });
+        clearPick();
+      }
+      drag = null;
+    };
+    return n;
+  }
+
+  function renderSectionHeader(line) {
+    const n = el('div', 'section');
+    const b = el('button', 'choice');
+    b.type = 'button';
+    const label = line.type === 'pinned-header' ? '置顶' : line.label;
+    b.setAttribute('aria-label', label);
+    b.setAttribute('aria-expanded', String(!line.collapsed));
+    b.onclick = () => {
+      if (ui.query || ui.filter) return;
+      apply({ kind: 'fold', key: line.key, defaultClosed: false });
+    };
+    b.append(icon(line.collapsed ? 'right' : 'down', 'chev'), el('span', 'name', label));
+    if (line.type === 'pinned-header') b.append(el('span', 'meta', `· ${line.count}`));
+    n.append(b);
+    if (line.collapsed) n.append(renderSummaryDots(line.counts));
+    return n;
+  }
+
+  function renderArchiveGroup(line) {
+    const { project, count, collapsed } = line;
+    const n = el('div', 'group');
+    const b = el('button', 'choice');
+    b.type = 'button';
+    b.setAttribute('aria-label', project.name);
+    b.setAttribute('aria-expanded', String(!collapsed));
+    b.onclick = () => apply({ kind: 'fold', key: line.key, defaultClosed: false });
+    b.append(icon(collapsed ? 'right' : 'down', 'chev'), el('span', 'name', project.name), el('span', 'meta', String(count)));
+    n.append(b);
+    const acts = el('div', 'actions');
+    acts.append(
+      btn('全部恢复', ev => {
+        ev.stopPropagation();
+        const allIds = data.rows.filter(r => p.sessions[r.id]?.archivedAt && (p.projectOf?.[r.id] || r.projectId) === project.id).map(r => r.id);
+        if (!allIds.length) return;
+        const snap = snapshotSessions(p, allIds);
+        apply({ kind: 'unarchive', ids: allIds }).then(ok => {
+          if (ok) tip(`已恢复 ${allIds.length} 个会话`, () => apply({ kind: 'restore-snapshot', snapshot: snap }));
+        });
+      }, 'ico', 'restore')
+    );
+    n.append(acts);
+    return n;
+  }
+
+  function renderLine(l) {
+    switch (l.type) {
+      case 'session':
+        return renderSession(l);
+      case 'folder':
+        return renderFolder(l);
+      case 'group':
+        return renderGroup(l);
+      case 'pinned-header':
+      case 'recent-header':
+        return renderSectionHeader(l);
+      case 'archive-group':
+        return renderArchiveGroup(l);
+      case 'spacer':
+        return el('div');
+      case 'empty': {
+        const n = el('div', 'empty-group');
+        n.append(el('span', '', '暂无会话'));
+        const acts = el('div', 'empty-acts');
+        if (!l.project.pinned && !l.project.isDefault) {
+          acts.append(btn('置顶以保留', () => apply({ kind: 'pin-project', projectId: l.project.id })));
+        }
+        if (opt.newInProject) {
+          acts.append(btn('新建会话', () => opt.newInProject(l.project.id)));
+        }
+        n.append(acts);
+        return n;
+      }
+      case 'more': {
+        const n = el('div', 'more');
+        if (l.amount > 0) {
+          n.append(
+            btn(`显示更多 · ${l.amount}`, () => {
+              ui.more[l.moreKey] = l.next;
+              refresh();
+            })
+          );
+        }
+        if (l.less) {
+          n.append(
+            btn('收起', () => {
+              delete ui.more[l.moreKey];
+              refresh();
+            })
+          );
+        }
+        return n;
+      }
+      case 'footer-open': {
+        const n = el('div', 'foot-item');
+        const b = btn('打开 / 新建项目…', ev => {
+          const rect = ev.currentTarget.getBoundingClientRect();
+          openProjectsPopup({ top: rect.top - 10, right: 6 });
+        }, 'choice', 'folderPlus');
+        n.append(b);
+        return n;
+      }
+      case 'footer-archived': {
+        const n = el('div', 'foot-item');
+        const b = el('button', 'choice');
+        b.type = 'button';
+        b.setAttribute('aria-label', `已归档 · ${l.count}`);
+        b.append(icon('box'), el('span', 'name', `已归档 · ${l.count}`), icon('right', 'arrow'));
+        b.onclick = () => archiveMode(true);
+        n.append(b);
+        return n;
+      }
+      default:
+        return el('div');
+    }
+  }
+
+  let lo = -1, hi = -1;
+  function draw(force = false) {
+    const y = scroller.scrollTop;
+    const end = y + (scroller.clientHeight || 600);
+    const arr = tree.lines;
+    let l = 0, h = arr.length;
+    while (l < h) {
+      const m = (l + h) >> 1;
+      if (arr[m].y < y) l = m + 1;
+      else h = m;
+    }
+    const first = Math.max(0, l - 7);
+    let last = l;
+    while (last < arr.length && arr[last].y < end + 200) last++;
+    if (!force && lo === first && hi === last) return;
+    lo = first;
+    hi = last;
+    const frag = document.createDocumentFragment();
+    if (!arr.length) {
+      frag.append(el('div', 'empty', ui.query || ui.filter ? '没有匹配的会话' : ui.archive ? '暂无已归档会话' : '暂无会话'));
+    }
+    for (let i = lo; i < hi; i++) {
+      const line = arr[i];
+      if (line.type === 'spacer') continue;
+      const cell = el('div', 'cell');
+      cell.style.top = line.y + 'px';
+      cell.append(renderLine(line));
+      frag.append(cell);
+    }
+    spacer.replaceChildren(frag);
+  }
+
+  function revealKey(targetKey) {
+    const item = tree.lines.find(l => l.key === targetKey);
+    if (!item || !scroller.clientHeight) return;
+    const top = scroller.scrollTop;
+    const bottom = top + scroller.clientHeight;
+    if (item.y < top || item.y + 30 > bottom) {
+      scroller.scrollTop = Math.max(0, item.y - Math.floor(scroller.clientHeight / 3));
+      draw(true);
+    }
+  }
+
+  function reveal() {
+    if (!data.active) return;
+    const item = tree.lines.find(l => l.type === 'session' && l.row.id === data.active);
+    if (item) revealKey(item.key);
+  }
+
+  async function locate() {
+    if (!data.active) {
+      tip('当前处于新会话草稿页');
+      return;
+    }
+    resetFilters();
+    ui.archive = false;
+    controlsSig = '';
+    refresh();
+    const row = data.rows.find(r => r.id === data.active);
+    if (!row) {
+      tip('当前会话尚未进入列表');
+      return;
+    }
+    if (p.listMode === 'project') {
+      const fid = folderOfSession(p, row.id);
+      const pid = (fid && p.folders[fid]?.projectId) || p.projectOf?.[row.id] || row.projectId;
+      await apply({ kind: 'set-fold', key: 'group:' + pid, closed: false });
+      if (fid) await apply({ kind: 'set-fold', key: 'folder:' + fid, closed: false });
+    }
+    reveal();
+  }
+
+  let recording = '';
+  function refresh() {
+    if (disposed) return;
+    tree = model(data, p, ui);
+    let height = 0;
+    for (const l of tree.lines) {
+      l.y = height;
+      height += l.type === 'spacer' ? 8 : l.type === 'more' ? 24 : 28;
+    }
+    spacer.style.height = height + 'px';
+    renderChrome();
+    updateSelBar();
+    draw(true);
+    if (!renaming && !ui.archive && !ui.query && !ui.filter && p.listMode === 'project') {
+      const fresh = tree.orderKeys.filter(k => !p.projectOrder.includes(k));
+      if (fresh.length && JSON.stringify(fresh) !== recording) {
+        recording = JSON.stringify(fresh);
+        apply({ kind: 'record-projects', keys: fresh });
+      }
+    }
+  }
+
+  function schedule() {
+    if (!raf) {
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        if (!disposed && !renaming) draw();
+      });
+    }
+  }
+  scroller.onscroll = () => {
+    if (Math.abs(scroller.scrollTop - lastScrollTop) > 2) {
+      lastScrollTop = scroller.scrollTop;
+      cancelMenu();
+    }
+    schedule();
+  };
+  const observer = new ResizeObserver(schedule);
+  observer.observe(scroller);
+
+  function dispose() {
+    disposed = true;
+    observer.disconnect();
+    window.removeEventListener('storage', storage);
+    clearTimeout(toastId);
+    cancelAnimationFrame(raf);
+    root.replaceChildren();
+  }
+
+  try {
+    refresh();
+  } catch (e) {
+    dispose();
+    throw e;
+  }
+
+  return {
+    dispose,
+    reveal,
+    openProject(projectId) {
+      openedProjects.add(projectId);
+      if (!renaming) refresh();
+    },
+    assignToFolder(sessionId, folderId) {
+      return apply({ kind: 'move-to-folder', ids: [sessionId], folderId, expand: true });
+    },
+    update(next) {
+      if (renaming) {
+        pendingData = next;
+        return;
+      }
+      const prevProjectIds = new Set((data.projects || []).map(pr => pr.id));
+      for (const pr of next.projects || []) {
+        if (!prevProjectIds.has(pr.id)) openedProjects.add(pr.id);
+      }
+      const changed = data.active !== next.active;
+      data = next;
+      refresh();
+      if (changed && !ui.query && !ui.filter) reveal();
+    },
+    stats() {
+      return {
+        count: tree.count,
+        groups: tree.projects.length,
+        rendered: spacer.querySelectorAll('.line').length,
+      };
+    },
+  };
+}
+
+
+
+
+function demo(css) {
+  const $ = id => document.getElementById(id);
+  const node = $('surface');
+  const shadow = node.attachShadow({ mode: 'open' });
+  const titles = [
+    '261223-奇点-四角色视频批产',
+    '261223-奇点-热点素材整理',
+    '261222-奇点-卡面打码复核',
+    '261223-开发-反重力侧栏',
+    '261222-开发-会话列表回归测试',
+    '261221-画布-多媒体节点布局',
+    '261220-配置-工作区设置同步',
+    '261220-画布-图片分类和命名',
+    '261219-飞书-周报模板',
+    '261218-开发-插件升级检查',
+  ];
+  let view, data, large = false, seq = 100;
+  const storageKey = 'asm:demo:v2';
+
+  function close() {
+    view?.dispose();
+    view = null;
+    $('again').hidden = false;
+  }
+
+  function details() {
+    const r = data.rows.find(x => x.id === data.active);
+    const pr = data.projects.find(p => p.id === (r?.projectId || data.activeProjectId || data.defaultProjectId));
+    $('title').textContent = r ? r.title : `新会话草稿（${pr?.name || 'Antigravity工作目录'}）`;
+    $('project').textContent = pr?.name || 'Antigravity工作目录';
+    $('state').textContent = r ? statusNames[r.status] : '草稿';
+    $('volume').textContent = `${data.rows.length} 条示例会话 · ${data.projects.length} 个项目 · 不连接外部服务`;
+  }
+
+  function mount() {
+    $('again').hidden = true;
+    const opt = {
+      data,
+      storageKey,
+      open(id) {
+        data.active = id;
+        const hit = data.rows.find(r => r.id === id);
+        if (hit) hit.unread = false;
+        details();
+        view.update(data);
+      },
+      newInProject(projectId) {
+        const pid = projectId || data.defaultProjectId;
+        const pr = data.projects.find(p => p.id === pid) || data.projects[0];
+        const id = 'demo-new-' + ++seq;
+        data.rows.unshift({
+          id,
+          title: `新会话 ${seq}`,
+          project: pr.name,
+          projectId: pr.id,
+          updated: Date.now(),
+          created: Date.now(),
+          status: 'idle',
+          unread: false,
+        });
+        data.active = id;
+        details();
+        view.update(data);
+      },
+      newInFolder(projectId, folderId) {
+        opt.newInProject(projectId);
+        view.assignToFolder(data.active, folderId);
+      },
+      projectActions: [
+        {
+          type: 'NEW_PROJECT',
+          label: '新建本地 / 远程项目…',
+          onClick() {
+            const id = 'proj-' + ++seq;
+            data.projects.push({ id, name: `新建项目 ${seq - 100}`, kind: 'project', hideWhenEmpty: false, isDefault: false });
+            details();
+            view.update(data);
+          },
+        },
+      ],
+      exitName: '关闭预览',
+      exit: close,
+    };
+    try {
+      view = sidebar(shadow, css, opt);
+    } catch {
+      view = sidebar(shadow, css, { ...opt, storageKey: null });
+    }
+  }
+
+  function load() {
+    close();
+    const now = Date.now();
+    const projects = [
+      { id: '71149bef-02b8-4a86-adaa-8d81281dfcc4', name: 'Antigravity工作目录', kind: 'project', hideWhenEmpty: false, isDefault: true },
+      { id: 'proj-canvas', name: 'canvas-bug-bot', kind: 'project', hideWhenEmpty: false, isDefault: false },
+      { id: 'outside-of-project', name: 'Outside of Project', kind: 'outside', hideWhenEmpty: true, isDefault: false },
+    ];
+    data = {
+      active: 'demo-3',
+      defaultProjectId: projects[0].id,
+      activeProjectId: projects[0].id,
+      projects,
+      rows: Array.from({ length: large ? 1000 : 32 }, (_, i) => {
+        const updated = now - 60000 * (i < 10 ? i * 16 : Math.floor((i - 8) ** 1.55 * 60));
+        const pr = projects[i % 5 === 0 ? 1 : i % 7 === 0 ? 2 : 0];
+        return {
+          id: 'demo-' + i,
+          title: `${titles[i % titles.length]}${i >= titles.length ? ' · ' + (Math.floor(i / titles.length) + 1) : ''}`,
+          project: pr.name,
+          projectId: pr.id,
+          updated,
+          created: updated - 120000,
+          status: i === 0 || i === 8 ? 'running' : i === 4 ? 'waiting' : i === 11 ? 'error' : 'idle',
+          unread: i === 1 || i === 7,
+        };
+      }),
+    };
+    details();
+    mount();
+  }
+
+  $('theme').onclick = () => node.toggleAttribute('light', document.body.classList.toggle('light'));
+  $('load').onclick = () => {
+    large = !large;
+    $('load').textContent = large ? '返回小样' : '1,000 条测试';
+    load();
+  };
+  $('finish').onclick = () => {
+    const r = data.rows.find(x => busy(x) && x.id !== data.active) || data.rows.find(x => x.id !== data.active);
+    r.status = busy(r) ? 'idle' : 'running';
+    r.unread = !busy(r);
+    r.updated = Date.now();
+    view?.update(data);
+    details();
+  };
+  $('reset').onclick = () => {
+    try {
+      localStorage.removeItem(storageKey);
+    } catch {}
+    load();
+  };
+  $('again').onclick = mount;
+  load();
+}
+
+demo(":host{display:block;position:absolute;inset:0;z-index:6;min-width:0;isolation:isolate;--panel:var(--asm-bg,#111114);--text:#e6e7eb;--muted:#9da0ac;--dim:#767a88;--line:#ffffff12;--hover:#ffffff0e;--on:#93baff18;--picked:#93baff24;--accent:#8ab4f8;--card:#222328;--warn:#f3b858;--red:#f38989;color-scheme:dark}\n:host([light]){color-scheme:light;--panel:var(--asm-bg,#f7f8fa);--text:#1f2329;--muted:#555e6d;--dim:#757e8e;--line:#17233114;--hover:#1723310a;--on:#2468e514;--picked:#2468e522;--accent:#2764c8;--card:#ffffff;--warn:#ad6800;--red:#be4242}\n*{box-sizing:border-box}\n[hidden]{display:none !important}\nbutton,input,select{font:inherit;color:inherit;border:0;background:none;outline:none;min-width:0}\nbutton,select{cursor:pointer}\nbutton{border-radius:6px;padding:0 6px}\nbutton:hover,select:hover{background:var(--hover);color:var(--text)}\nbutton:focus-visible,input:focus-visible,select:focus-visible{outline:1.5px solid var(--accent);outline-offset:-1.5px}\nbutton:disabled{opacity:.4;cursor:default;pointer-events:none}\nsvg{width:14px;height:14px;flex:none;pointer-events:none}\n.asm{position:absolute;inset:0;display:flex;flex-direction:column;background:var(--panel);color:var(--text);font:12px/1.4 'Segoe UI','Microsoft Yahei UI',sans-serif;user-select:none;overflow:hidden}\n.toolbar,.bar,.group,.folder,.line,.more,.empty-group,.section,.foot-item,.ico,.tag,.actions,.hint,.choice,.inline-edit{display:flex;align-items:center}\n.ico{justify-content:center;flex:none;width:24px;height:24px;padding:0;color:var(--dim);border-radius:6px}\n.ico:hover{color:var(--text);background:var(--hover)}\n.ico.on{background:var(--hover);color:var(--text)}\n.toolbar{gap:2px;padding:2px 6px 4px;height:30px;flex:none;border-bottom:1px solid var(--line)}\n.toolbar-label{flex:1;padding-left:6px;font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.bar{margin:6px 8px 4px;color:var(--muted);background:var(--hover);border:1px solid var(--line);border-radius:7px;padding:0 4px 0 8px;gap:4px;flex:none}\n.bar input{flex:1;height:26px;color:var(--text);outline:0}\n.bar:focus-within{border-color:var(--accent)}\n.bar input::placeholder{color:var(--dim)}\n.bar select{font-size:11px;max-width:60px;height:20px;border-radius:4px;color:var(--muted)}\n.bar select option{background:var(--card);color:var(--text)}\n.sel-bar{margin:2px 8px 4px;padding:4px 8px;border-radius:6px;background:var(--picked);display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--text);flex:none}\n.sel-bar button{font-size:11px;color:var(--accent);padding:2px 6px}\n.scroll{flex:1;overflow-y:auto;position:relative;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent;padding-top:4px;padding-bottom:10px}\n.spacer{position:relative}\n.cell{position:absolute;left:6px;right:6px}\n.group,.folder,.line,.section,.empty-group,.foot-item{height:28px;border-radius:7px;position:relative;gap:2px}\n.group,.section{color:var(--muted);font-weight:600}\n.section{font-size:11px;letter-spacing:.04em}\n.group.current .choice,.group:hover .choice,.section:hover .choice{color:var(--text)}\n.group:hover,.folder:hover,.line:hover,.line:focus-within,.section:hover,.foot-item:hover{background:var(--hover)}\n.folder .choice{padding-left:16px;gap:4px;color:var(--muted);font-weight:500}\n.folder:hover .choice{color:var(--text)}\n.folder .f-count{color:var(--dim);font-size:11px;font-weight:400;margin-left:2px;flex:none;font-variant-numeric:tabular-nums}\n.folder .choice svg.chev,.group .choice svg.chev,.section .choice svg.chev{width:12px;height:12px;color:var(--dim)}\n.group:hover .choice svg.chev,.folder:hover .choice svg.chev,.section:hover .choice svg.chev{color:var(--muted)}\n.line.current{background:var(--on)}\n.line.current:before{content:'';position:absolute;left:0;top:7px;bottom:7px;width:3px;border-radius:3px;background:var(--accent)}\n.line.picked{background:var(--picked);box-shadow:inset 0 0 0 1px var(--accent)}\n.choice{height:100%;flex:1;text-align:left;gap:5px;overflow:hidden;padding:0 6px 0 20px;width:0}\n.line.in-folder .choice{padding-left:34px}\n.group .choice,.section .choice{padding-left:5px;gap:4px}\n.foot-item .choice{padding-left:5px;gap:6px;color:var(--dim);font-weight:400}\n.foot-item:hover .choice{color:var(--text)}\n.foot-item .choice svg{width:13px;height:13px;color:var(--dim)}\n.foot-item:hover .choice svg{color:var(--muted)}\n.foot-item .arrow{margin-left:auto;width:12px;height:12px;color:var(--dim)}\n.choice:hover{background:none}\n.name,.meta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.name{flex:auto;min-width:0}\n.folder .name{flex:0 1 auto}\n.meta{font-size:11px;color:var(--dim);max-width:38%;font-weight:400;flex-shrink:0;font-variant-numeric:tabular-nums}\n.current .name{font-weight:500}\n.pin-mark{width:10px;height:10px;color:var(--dim);flex:none;margin-left:3px}\n.actions{display:none;padding-right:2px;gap:1px;flex:none}\n.line:is(:hover,:focus-within) .actions,.group:is(:hover,:focus-within) .actions,.folder:is(:hover,:focus-within) .actions{display:flex}\n.line:is(:hover,:focus-within) .meta:not(.keep-running),.folder:is(:hover,:focus-within) .summary,.group:is(:hover,:focus-within) .summary{display:none}\n.summary{display:flex;align-items:center;gap:4px;padding-right:4px;flex:none}\n.tag{display:inline-flex;align-items:center;margin:0 2px;gap:3px;font-size:10px;font-weight:500}\n.tag:before{content:'';background:currentColor;border-radius:100%;width:6px;height:6px}\n.unread{color:var(--accent)}\n.waiting{color:var(--warn)}\n.error{color:var(--red)}\n.unknown{color:var(--dim)}\n.unknown:before{content:'?';font-size:11px;background:none;line-height:6px}\n.running{color:var(--accent)}\n.running:before{width:10px;height:10px;background:none;border:1.5px solid currentColor;border-right-color:transparent;animation:spin 1.1s linear infinite}\n@keyframes spin{to{transform:rotate(360deg)}}\n@media(prefers-reduced-motion:reduce){.running:before{animation:none}}\n.more{height:24px;color:var(--dim);font-size:11px;padding-left:20px;gap:6px}\n.more button{height:22px;padding:0 4px;color:var(--dim)}\n.more button:hover{color:var(--text)}\n.empty-group{padding:0 6px 0 20px;color:var(--dim);font-size:11px;gap:6px}\n.empty-group .empty-acts{margin-left:auto;display:flex;gap:2px}\n.empty-group button{height:22px;padding:0 6px;font-size:11px;color:var(--muted)}\n.empty-group button:hover{color:var(--text)}\n.inline-edit{flex:1;padding:0 4px 0 16px;gap:3px}\n.group .inline-edit{padding-left:20px}\n.line.in-folder .inline-edit{padding-left:34px}\n.inline-edit input{flex:1;height:22px;padding:0 6px;border:1px solid var(--accent);border-radius:5px;background:var(--panel);color:var(--text);font-size:12px}\n.menu{position:absolute;z-index:20;width:min(216px,94%);padding:4px;border:1px solid var(--line);border-radius:10px;background:var(--card);box-shadow:0 8px 28px #0006;max-height:88%;overflow:auto}\n.menu button{display:flex;flex-direction:column;align-items:flex-start;text-align:left;padding:6px 9px;width:100%;border-radius:6px;gap:1px;color:var(--text)}\n.menu button .m-row{display:flex;align-items:center;gap:7px;width:100%}\n.menu button .m-note{font-size:10.5px;color:var(--dim);padding-left:21px}\n.menu button.danger{color:var(--red)}\n.menu hr{border:0;border-top:1px solid var(--line);margin:4px 2px}\n.menu-head{padding:4px 9px 2px;font-size:10.5px;color:var(--dim);font-weight:600}\n.hint{position:absolute;left:8px;right:8px;bottom:10px;z-index:15;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--card);box-shadow:0 4px 22px #0005;border:1px solid var(--line);border-radius:8px;font-size:12px}\n.hint button{color:var(--accent);white-space:nowrap;font-weight:600}\n.empty{color:var(--muted);text-align:center;padding:32px 10px}\n.drop-before::after,.drop-after::after{content:'';position:absolute;left:16px;right:6px;height:2px;background:var(--accent);pointer-events:none;border-radius:2px;z-index:5}\n.drop-before::after{top:-1px}\n.drop-after::after{bottom:-1px}\n.drop-before::before,.drop-after::before{content:'';position:absolute;left:13px;width:6px;height:6px;border-radius:50%;background:var(--accent);pointer-events:none;z-index:6}\n.drop-before::before{top:-3px}\n.drop-after::before{bottom:-3px}\n.drop-into{background:var(--on) !important;box-shadow:inset 0 0 0 1.5px var(--accent)}\n.grow{flex:1;font-weight:600;padding-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n")})()</script></body></html>
