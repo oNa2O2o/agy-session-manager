@@ -63,6 +63,69 @@ export function runtime(command, css) {
   let signature = JSON.stringify(start.data);
   let lastMinute = Math.floor(Date.now() / 60000);
   const prevInert = originList.inert;
+  const origInsertBefore = Node.prototype.insertBefore;
+  let insertGuardInstalled = false;
+
+  // Guard ACV community-nav syncMount 60fps insertBefore crash when host DOM wraps the anchor
+  const installInsertGuard = () => {
+    if (smoke || insertGuardInstalled) return;
+    insertGuardInstalled = true;
+    Node.prototype.insertBefore = function guardedInsertBefore(newNode, refNode) {
+      if (
+        refNode &&
+        refNode.parentNode !== this &&
+        newNode &&
+        (newNode.id === 'ag-sidebar-community-nav-btn' ||
+          newNode.getAttribute?.('data-ag-sidebar-community-row') === 'true' ||
+          newNode.getAttribute?.('data-ag-sidebar-community') === 'true')
+      ) {
+        return this.appendChild(newNode);
+      }
+      return origInsertBefore.call(this, newNode, refNode);
+    };
+  };
+
+  const syncArmorBadge = enabled => {
+    const badge = document.getElementById('agarmor-badge');
+    if (!badge) return;
+    badge.style.opacity = enabled ? '1' : '0.45';
+    badge.title = enabled ? '破甲：已开启' : '破甲：已关闭（高速直通）';
+  };
+
+  let armorProbed = false;
+  const probeArmor = async () => {
+    if (smoke || closed) return;
+    try {
+      const r = await fetch('http://127.0.0.1:50100/__armor/status', { cache: 'no-store' });
+      if (!r.ok) return;
+      const j = await r.json();
+      if (!closed && typeof j?.enabled === 'boolean') {
+        armorProbed = true;
+        view?.setArmorState(j.enabled);
+        syncArmorBadge(j.enabled);
+      }
+    } catch (e) {
+      if (window[slot]) window[slot].armorErr = String(e);
+    }
+  };
+
+  const toggleArmor = async nextEnabled => {
+    try {
+      const r = await fetch('http://127.0.0.1:50100/__armor/switch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: Boolean(nextEnabled) }),
+        cache: 'no-store',
+      });
+      if (!r.ok) return null;
+      const j = await r.json();
+      if (typeof j?.enabled === 'boolean') {
+        syncArmorBadge(j.enabled);
+        return j.enabled;
+      }
+    } catch {}
+    return null;
+  };
 
   const healDraftCollision = (h, targetProjectId = null) => {
     if (smoke || closed || typeof h.store?.dispatch !== 'function') return false;
@@ -166,6 +229,10 @@ export function runtime(command, css) {
     clearInterval(timer);
     clearTimeout(queued);
     document.removeEventListener('click', interceptTopNew, true);
+    if (insertGuardInstalled && Node.prototype.insertBefore !== origInsertBefore) {
+      Node.prototype.insertBefore = origInsertBefore;
+      insertGuardInstalled = false;
+    }
     originList.inert = prevInert;
     node.remove();
     if (window[slot]?.node === node) delete window[slot];
@@ -222,6 +289,7 @@ export function runtime(command, css) {
         lastMinute = minute;
       }
       theme();
+      if (!armorProbed) probeArmor();
       invalid = 0;
     } catch {
       if (++invalid >= 2) exit();
@@ -270,6 +338,7 @@ export function runtime(command, css) {
       open,
       newInProject,
       newInFolder,
+      toggleArmor: smoke ? null : toggleArmor,
       projectActions: start.createProjectItems,
     });
     unsubscribe = start.store.subscribe(schedule);
@@ -298,10 +367,12 @@ export function runtime(command, css) {
       if (!restored) throw Error('还原检查未通过');
       return { mode: 'smoke', ...report, ...layout, restored };
     }
+    installInsertGuard();
     document.addEventListener('click', interceptTopNew, true);
     window[slot] = { exit, node };
     window.addEventListener('pagehide', exit, { once: true });
     timer = setInterval(sync, 1800);
+    probeArmor();
     return { mode: 'preview', ...report, ...layout };
   } catch (e) {
     exit();

@@ -30,6 +30,7 @@ const paths = {
   restore: 'M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5',
   dot: 'M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0',
   close: 'M18 6L6 18M6 6l12 12',
+  shield: 'M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z',
 };
 
 function el(tag, cls, text) {
@@ -61,7 +62,7 @@ function btn(name, fn, cls = '', ico) {
   b.title = name;
   b.setAttribute('aria-label', name);
   if (ico) b.append(icon(ico));
-  if (!ico || cls !== 'ico') b.append(name);
+  if (!ico || !cls.split(/\s+/).includes('ico')) b.append(name);
   if (fn) b.onclick = fn;
   return b;
 }
@@ -85,6 +86,8 @@ export function sidebar(root, css, opt) {
   let p = key ? decode(localStorage.getItem(key)) : initial();
   let data = opt.data;
   let pendingData = null;
+  let armorState = null; // null = not present, true = ON, false = OFF
+  let armorBusy = false;
   let tree, menu, toast, toastId, raf = 0, drag = null, disposed = false, navigating = false, lastScrollTop = 0;
   let renaming = null; // { kind: 'folder'|'project'|'session', id, value, defaultName? }
   let picked = null; // { projectId, ids: Set<string>, anchorId }
@@ -323,7 +326,7 @@ export function sidebar(root, css, opt) {
 
   let controlsSig = '';
   function renderChrome() {
-    const sig = [ui.archive, tree.archiveCount, p.listMode, ui.searchOpen].join(':');
+    const sig = [ui.archive, tree.archiveCount, p.listMode, ui.searchOpen, armorState, armorBusy].join(':');
     if (controlsSig === sig) return;
     controlsSig = sig;
     toolbar.replaceChildren();
@@ -334,6 +337,33 @@ export function sidebar(root, css, opt) {
       );
     } else {
       toolbar.append(el('span', 'toolbar-label', p.listMode === 'recent' ? '按日期排序' : '会话'));
+      if (armorState !== null && opt.toggleArmor) {
+        const armorBtn = btn(
+          armorState ? '破甲已开启（点击关闭恢复高速）' : '破甲已关闭 · 高速直通（点击开启破甲）',
+          async () => {
+            if (armorBusy) return;
+            armorBusy = true;
+            renderChrome();
+            try {
+              const next = await opt.toggleArmor(!armorState);
+              if (typeof next === 'boolean') {
+                armorState = next;
+                tip(next ? '已开启破甲模式' : '已关闭破甲（高速直通）');
+              } else {
+                tip('破甲代理未响应');
+              }
+            } finally {
+              armorBusy = false;
+              controlsSig = '';
+              renderChrome();
+            }
+          },
+          'ico' + (armorState ? ' armor-on' : ''),
+          'shield'
+        );
+        armorBtn.setAttribute('aria-pressed', String(armorState));
+        toolbar.append(armorBtn);
+      }
       if (opt.newInProject) {
         toolbar.append(btn('新建会话', () => opt.newInProject(data.defaultProjectId), 'ico', 'plus'));
       }
@@ -1299,6 +1329,13 @@ export function sidebar(root, css, opt) {
   return {
     dispose,
     reveal,
+    setArmorState(enabled) {
+      const next = typeof enabled === 'boolean' ? enabled : null;
+      if (armorState === next) return;
+      armorState = next;
+      controlsSig = '';
+      renderChrome();
+    },
     openProject(projectId) {
       openedProjects.add(projectId);
       if (!renaming) refresh();
