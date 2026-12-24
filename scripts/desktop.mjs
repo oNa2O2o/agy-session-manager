@@ -2,6 +2,7 @@ import {connectDesktop} from './client.mjs';
 import {runner,bundle} from './build.mjs';
 import {matches,decide,checkReport,validatedBuild} from './compat.mjs';
 import {waitForReplacement} from './relay.mjs';
+import {syncWindowPrefs} from './prefs-sync.mjs';
 import {decode} from '../src/model.mjs';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -33,8 +34,18 @@ async function trial(client,mode,active=()=>true){
   if(!report?.mode)throw Error('没有收到侧栏状态');
   const verdict=decide(meta,report,verified);
   if(mode==='probe')return {...report,...verdict};
-  if(mode==='toggle'&&report.mounted)return evaluate(runner('off'));
-  if(report.mounted&&mode==='mount')return {mode:'preview',existing:true};
+  if(mode==='toggle'&&report.mounted){
+    await syncWindowPrefs(client,{backupFile:backup}).catch(()=>{});
+    return evaluate(runner('off'));
+  }
+  if(report.mounted&&mode==='mount'){
+    const sync=await syncWindowPrefs(client,{backupFile:backup}).catch(()=>null);
+    if(sync?.restoredToWindow){
+      await evaluate(runner('off'));
+      return evaluate(runner('mount'));
+    }
+    return {mode:'preview',existing:true};
+  }
   if(report.mounted||!checkReport(report))throw Error('先恢复原生界面，并确认会话列表完整');
   if(mode!=='review'&&!verdict.allow)throw Error(verdict.message);
   const smoke=await evaluate(runner('smoke'));
@@ -50,6 +61,8 @@ async function trial(client,mode,active=()=>true){
     const ok=await evaluate(`(()=>{${bundle(['model'])}\nconst k='asm:sidebar:v2';if(window[Symbol.for('asm.preview.v1')]||localStorage.getItem(k)!==null)return false;const raw=${JSON.stringify(raw)};decode(raw);localStorage.setItem(k,raw);return true})()`);
     if(!ok)throw Error('当前已有配置，已保留现有状态');return {mode:'restored'};
   }
+  const synced=await syncWindowPrefs(client,{backupFile:backup}).catch(e=>({error:e.message}));
+  if(synced?.restoredToWindow)console.log({prefsRestored:synced});
   return evaluate(runner('mount'));
 }
 async function relay(first){
@@ -72,11 +85,23 @@ async function relay(first){
   }finally{if(active())rmSync(lease,{force:true})}
 }
 async function run(){
-  if(!['probe','smoke','toggle','mount','reload','review','off','backup','restore','relay'].includes(command))throw Error('用法：node scripts/desktop.mjs probe|smoke|toggle|mount|reload|review|off|backup|restore|relay');
+  if(!['probe','smoke','toggle','mount','reload','review','off','backup','restore','relay','sync'].includes(command))throw Error('用法：node scripts/desktop.mjs probe|smoke|toggle|mount|reload|review|off|backup|restore|relay|sync');
   if(['off','toggle','mount','reload','review'].includes(command))rmSync(lease,{force:true});
   const client=await connectDesktop();
-  if(command==='off')return client.evaluate(runner('off'));
+  if(command==='sync'){
+    const synced=await syncWindowPrefs(client,{backupFile:backup});
+    if(synced.restoredToWindow){
+      const state=await client.evaluate(runner('probe'));
+      if(state?.mounted){await client.evaluate(runner('off'));await trial(client,'mount')}
+    }
+    return synced;
+  }
+  if(command==='off'){
+    await syncWindowPrefs(client,{backupFile:backup}).catch(()=>{});
+    return client.evaluate(runner('off'));
+  }
   if(command==='reload'){
+    await syncWindowPrefs(client,{backupFile:backup}).catch(()=>{});
     await client.evaluate(runner('off'));
     return trial(client,'mount');
   }

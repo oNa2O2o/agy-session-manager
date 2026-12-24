@@ -19,8 +19,16 @@
   - 跨项目置顶区、按项目归档视图（含恢复与撤销）、项目置顶/重命名/折叠其他/展开全部/批量归档 7 天前或全部空闲会话。
   - 运行中、等待输入、状态未知会话禁止归档。
 
+- **一键安装与无感启动（Windows）**：
+  - 安装时默认**直接替换**桌面 / 开始菜单 / 任务栏现有的 `Antigravity.lnk` 快捷方式（自动备份原快捷方式，支持一键卸载恢复）。
+  - 双击原 Antigravity 图标即可自动等待本地代理端口就绪（检测到本地 agarmor 代理配置时自动等待，避免模型加载失败）、拉起反重力并自动挂载 ASM 侧栏与破甲开关。
+- **跨重启 / 跨随机端口偏好持久化**：
+  - 反重力每次重启都会更换本机随机端口（`http://127.0.0.1:<port>`），导致 Chromium `localStorage` 按端口隔离。ASM 在挂载与卸载前会自动扫描历史本地端口的 LevelDB 记录与本地备份文件，自动恢复并同步最新的文件夹分类、置顶与归档状态，重启不再丢失分类。
+
 ## 日常入口
 
+- `安装快捷方式.vbs`：一键编译启动器并**默认替换**桌面 / 开始菜单原有 `Antigravity` 快捷方式（推荐首次安装直接双击）。
+- `卸载快捷方式.vbs`：卸载启动器并还原原有 `Antigravity` 快捷方式。
 - `试用侧栏.vbs`：在当前反重力窗口切换 ASM / 原生侧栏。
 - `恢复原生.vbs`：一键退出 ASM 恢复原生侧栏，或直接点侧栏右下角退出按钮。
 - `更新接力.vbs` / `更新后适配.vbs`：配合反重力更新使用，构建变化默认保留原生列表。
@@ -30,9 +38,13 @@
 ## 命令行
 
 ```powershell
+npm run install:shortcut      # 编译启动器并默认替换原有 Antigravity 快捷方式（可加 --keep-original 保留原图标）
+npm run status:shortcut       # 查看快捷方式与启动器状态
+npm run uninstall:shortcut    # 卸载启动器并恢复原有快捷方式
 node scripts/build.mjs
-node --test tests/core.test.mjs tests/compat.test.mjs tests/relay.test.mjs
+npm test
 node tests/browser.mjs
 node scripts/desktop.mjs reload     # 热重载最新构建到当前反重力窗口
+node scripts/desktop.mjs sync       # 手动同步跨端口分类/偏好到当前窗口并更新本地备份
 node scripts/desktop.mjs off        # 恢复原生侧栏
 ```

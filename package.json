@@ -5,16 +5,20 @@
   "description": "Pi-Web style session sidebar for Antigravity Desktop (virtual folders, pins, archive, date sort, default workspace routing & native new-project support)",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --test tests/core.test.mjs tests/compat.test.mjs tests/relay.test.mjs",
+    "test": "node --test tests/core.test.mjs tests/compat.test.mjs tests/relay.test.mjs tests/prefs-sync.test.mjs tests/install.test.mjs",
     "test:browser": "node tests/browser.mjs",
     "preflight": "node scripts/preflight.mjs",
     "probe": "node scripts/desktop.mjs probe",
     "smoke": "node scripts/desktop.mjs smoke",
     "mount": "node scripts/desktop.mjs mount",
     "reload": "node scripts/desktop.mjs reload",
+    "sync": "node scripts/desktop.mjs sync",
     "off": "node scripts/desktop.mjs off",
     "backup": "node scripts/desktop.mjs backup",
-    "restore": "node scripts/desktop.mjs restore"
+    "restore": "node scripts/desktop.mjs restore",
+    "install:shortcut": "node scripts/install.mjs",
+    "uninstall:shortcut": "node scripts/install.mjs uninstall",
+    "status:shortcut": "node scripts/install.mjs status"
   },
   "engines": {
     "node": ">=22.4.0"

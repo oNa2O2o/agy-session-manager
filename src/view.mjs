@@ -185,7 +185,10 @@ export function sidebar(root, css, opt) {
       }
       const changed = action(next, a);
       if (changed === false) return false;
-      if (key) localStorage.setItem(key, JSON.stringify(next));
+      if (key) {
+        next.updatedAt = Date.now();
+        localStorage.setItem(key, JSON.stringify(next));
+      }
       p = next;
       if (!renaming) refresh();
       return true;
