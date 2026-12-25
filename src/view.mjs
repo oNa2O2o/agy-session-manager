@@ -350,7 +350,9 @@ export function sidebar(root, css, opt) {
       return ps === scope && pr.id !== 'outside-of-project' && pr.kind !== 'standalone';
     });
     if (list.length) {
-      const def = list.find(pr => pr.isDefault || pr.name === 'Antigravity工作目录');
+      const withFolders = list.find(pr => projectFolders(p, pr.id, false).length > 0);
+      if (withFolders) return withFolders.id;
+      const def = list.find(pr => pr.isDefault || pr.name === 'Antigravity工作目录' || pr.name === 'Antigravity');
       return (def || list[0]).id;
     }
     return data.defaultProjectId;
@@ -401,7 +403,7 @@ export function sidebar(root, css, opt) {
   }
 
   function renderChrome() {
-    const sig = [ui.archive, tree.archiveCount, p.listMode, ui.searchOpen, armorState, armorBusy].join(':');
+    const sig = [ui.archive, tree.archiveCount, p.listMode, tree.activeScope, ui.searchOpen, armorState, armorBusy].join(':');
     if (controlsSig === sig) return;
     controlsSig = sig;
     toolbar.replaceChildren();
@@ -438,6 +440,10 @@ export function sidebar(root, css, opt) {
           }
         };
         toolbar.append(armorBtn);
+      }
+      if (tree.activeScope === 'local' && p.listMode === 'project') {
+        const targetPid = defaultProjectIdForCurrentScope();
+        if (targetPid) toolbar.append(btn('新建分组', () => createFolder(targetPid), 'ico', 'folderPlus'));
       }
       if (opt.newInProject) {
         toolbar.append(btn('新建会话', () => opt.newInProject(defaultProjectIdForCurrentScope()), 'ico', 'plus'));
@@ -1403,6 +1409,7 @@ export function sidebar(root, css, opt) {
       height += l.type === 'spacer' ? 8 : l.type === 'more' ? 24 : 28;
     }
     spacer.style.height = height + 'px';
+    panel.classList.toggle('flat-local', !ui.archive && p.listMode === 'project' && tree.activeScope === 'local');
     renderChrome();
     renderScopeTabs();
     updateSelBar();

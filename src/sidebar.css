@@ -57,6 +57,9 @@ svg{width:14px;height:14px;flex:none;pointer-events:none}
 .line.picked{background:var(--picked);box-shadow:inset 0 0 0 1px var(--accent)}
 .choice{height:100%;flex:1;text-align:left;gap:5px;overflow:hidden;padding:0 6px 0 20px;width:0}
 .line.in-folder .choice{padding-left:34px}
+.flat-local .folder .choice{padding-left:6px}
+.flat-local .choice{padding-left:10px}
+.flat-local .line.in-folder .choice{padding-left:24px}
 .group .choice,.section .choice{padding-left:5px;gap:4px}
 .foot-item .choice{padding-left:5px;gap:6px;color:var(--dim);font-weight:400}
 .foot-item:hover .choice{color:var(--text)}

@@ -838,27 +838,16 @@ export function model(data, p, ui = {}, now = Date.now()) {
     return b.latest - a.latest || a.name.localeCompare(b.name);
   });
 
-  visibleProjects.forEach((pr, idx) => {
-    if (idx > 0) lines.push({ type: 'spacer', key: 'group-spacer:' + pr.id });
-    matchedCount += pr.items.length;
-    const gk = 'group:' + pr.id;
-    const expanded = searching ? true : isGroupExpanded(p, pr.id, pr.current || pr.isDefault || pr.allItems.length > 0 || openedSet.has(pr.id));
-    const counts = summarize(pr.items);
-    lines.push({
-      type: 'group',
-      key: gk,
-      project: pr,
-      expanded,
-      count: pr.items.length,
-      counts,
-    });
-    if (!expanded) return;
+  const rowActiveTier = row => (busy(row) ? 2 : row.id === data.active ? 1 : 0);
+  const entryActiveTier = e =>
+    e.kind === 'session' ? rowActiveTier(e.row) : e.members.reduce((m, r) => Math.max(m, rowActiveTier(r)), 0);
+  const priority = row => (busy(row) ? 0 : row.id === data.active ? 1 : 2);
 
-    const folders = projectFolders(p, pr.id, true);
+  const appendEntries = (items, folders, moreKey, fallbackProject, allowEmpty = false) => {
     const folderIds = new Set(folders.map(f => f.id));
     const inFolder = new Map();
     const ungrouped = [];
-    for (const r of pr.items) {
+    for (const r of items) {
       if (r.folderId && folderIds.has(r.folderId)) {
         if (!inFolder.has(r.folderId)) inFolder.set(r.folderId, []);
         inFolder.get(r.folderId).push(r);
@@ -872,12 +861,13 @@ export function model(data, p, ui = {}, now = Date.now()) {
       return !f.archivedAt || members.length > 0;
     });
 
-    const sortMembers = list => list.sort((a, b) => sessionSortKey(p, b) - sessionSortKey(p, a) || byRecent(a, b));
+    const sortMembers = list =>
+      list.sort((a, b) => rowActiveTier(b) - rowActiveTier(a) || sessionSortKey(p, b) - sessionSortKey(p, a) || byRecent(a, b));
     sortMembers(ungrouped);
     for (const members of inFolder.values()) sortMembers(members);
 
     if (!activeFolders.length && !ungrouped.length) {
-      lines.push({ type: 'empty', key: 'empty:' + pr.id, project: pr });
+      if (allowEmpty && fallbackProject) lines.push({ type: 'empty', key: 'empty:' + fallbackProject.id, project: fallbackProject });
       return;
     }
 
@@ -887,10 +877,9 @@ export function model(data, p, ui = {}, now = Date.now()) {
       const members = inFolder.get(folder.id) || [];
       entries.push({ kind: 'folder', folder, members, sortKey: folderSortKey(p, folder, members), i: ungrouped.length + i });
     });
-    entries.sort((a, b) => b.sortKey - a.sortKey || a.i - b.i);
+    entries.sort((a, b) => entryActiveTier(b) - entryActiveTier(a) || b.sortKey - a.sortKey || a.i - b.i);
 
-    const shownMore = ui.more?.[gk] ?? 0;
-    const priority = row => (row.id === data.active ? 0 : busy(row) ? 1 : 2);
+    const shownMore = ui.more?.[moreKey] ?? 0;
     const folderEntries = entries.filter(e => e.kind === 'folder');
     const visibleFolders = searching
       ? new Set(folderEntries)
@@ -908,8 +897,10 @@ export function model(data, p, ui = {}, now = Date.now()) {
 
     for (const e of visibleEntries) {
       if (e.kind === 'session') {
+        const pr = projectMap.get(e.row.projectId) || fallbackProject;
         lines.push({ type: 'session', key: 'session:group:' + e.row.id, row: e.row, project: pr, context: 'group', sortKey: e.sortKey });
       } else {
+        const pr = projectMap.get(e.folder.projectId) || fallbackProject;
         const fk = 'folder:' + e.folder.id;
         const fExpanded = searching ? true : isFolderExpanded(p, e.folder.id);
         lines.push({
@@ -959,14 +950,44 @@ export function model(data, p, ui = {}, now = Date.now()) {
     if (!searching && (hiddenCount > 0 || revealed > 0)) {
       lines.push({
         type: 'more',
-        key: 'more:' + gk,
-        moreKey: gk,
+        key: 'more:' + moreKey,
+        moreKey,
         amount: hiddenCount,
         next: shownMore + SHOW_MORE_STEP,
         less: revealed > 0,
       });
     }
-  });
+  };
+
+  if (activeScope === 'local') {
+    const flatItems = nonPinnedLive.filter(matches);
+    matchedCount += flatItems.length;
+    const flatFolders = [];
+    for (const pr of projectMap.values()) {
+      for (const f of projectFolders(p, pr.id, true)) flatFolders.push(f);
+    }
+    const fallbackProject =
+      visibleProjects.find(pr => pr.id !== 'outside-of-project') || visibleProjects[0] || [...projectMap.values()][0] || null;
+    appendEntries(flatItems, flatFolders, 'group:local-flat', fallbackProject, false);
+  } else {
+    visibleProjects.forEach((pr, idx) => {
+      if (idx > 0) lines.push({ type: 'spacer', key: 'group-spacer:' + pr.id });
+      matchedCount += pr.items.length;
+      const gk = 'group:' + pr.id;
+      const expanded = searching ? true : isGroupExpanded(p, pr.id, pr.current || pr.isDefault || pr.allItems.length > 0 || openedSet.has(pr.id));
+      const counts = summarize(pr.items);
+      lines.push({
+        type: 'group',
+        key: gk,
+        project: pr,
+        expanded,
+        count: pr.items.length,
+        counts,
+      });
+      if (!expanded) return;
+      appendEntries(pr.items, projectFolders(p, pr.id, true), gk, pr, true);
+    });
+  }
 
   if (!searching) {
     if (visibleProjects.length > 0) lines.push({ type: 'spacer', key: 'footer-spacer' });

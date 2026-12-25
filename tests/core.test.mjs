@@ -45,7 +45,9 @@ test('保留完整原始标题，不按标签自动拆组，空旧项目默认�
   d.rows[1].title = '261223-开发-侧栏';
   d.rows[2].title = '完全无标签标题';
   const m = model(d, initial());
-  assert.equal(m.lines.filter(l => l.type === 'group').length, 1);
+  // 本地分页扁平展示，不显示多余的项目层级头，但仍记录可见与隐藏项目
+  assert.equal(m.lines.filter(l => l.type === 'group').length, 0);
+  assert.equal(m.projects.length, 1);
   assert.equal(m.hiddenProjects.length, 1);
   assert.deepEqual(
     sessionLines(m).map(l => l.row.title),
@@ -97,10 +99,16 @@ test('超过六条时显示运行、等待、未读、选中；每次增加二�
   d.rows[34].unread = true;
   d.active = d.rows[39].id;
   const before = model(d, p);
-  assert.equal(sessionLines(before).length, 10);
+  const shownIds = sessionLines(before).map(l => l.row.id);
+  // 运行/等待/当前选中自动置顶在前，未读也在可见范围内
+  assert.ok(shownIds.includes(d.rows[11].id));
+  assert.ok(shownIds.includes(d.rows[27].id));
+  assert.ok(shownIds.includes(d.rows[34].id));
+  assert.ok(shownIds.includes(d.rows[39].id));
+  assert.equal(shownIds.length, 7);
   const more = before.lines.find(l => l.type === 'more');
-  assert.equal(more.amount, 30);
-  assert.equal(sessionLines(model(d, p, { more: { [more.moreKey]: more.next } })).length, 30);
+  assert.equal(more.amount, 33);
+  assert.equal(sessionLines(model(d, p, { more: { [more.moreKey]: more.next } })).length, 27);
 });
 
 test('置顶互斥、归档、恢复、后续活动自动返回', () => {
@@ -130,6 +138,9 @@ test('进行中、等待输入、未知状态禁止归档', () => {
 
 test('项目置顶、排序与打开空项目展示', () => {
   const d = make(2), p = initial();
+  d.projects.forEach(pr => { pr.scope = 'cloud'; });
+  d.rows.forEach(r => { r.scope = 'cloud'; });
+  action(p, { kind: 'set-scope', scope: 'cloud' });
   const opened = new Set(['proj-b']);
   const keys = model(d, p, { openedProjects: opened }).orderKeys;
   assert.deepEqual(keys, [DEF_ID, 'proj-b']);
@@ -220,13 +231,40 @@ test('本地与云端分页隔离：默认仅展示本地会话与项目，切�
   assert.equal(localView.activeScope, 'local');
   assert.equal(localView.totalCount, 3);
   assert.deepEqual(localView.scopes.map(s => [s.id, s.liveCount]), [['local', 1], ['cloud', 2]]);
+  assert.equal(localView.lines.filter(l => l.type === 'group').length, 0);
   assert.deepEqual(sessionLines(localView).map(l => l.row.id), [localId]);
   assert.deepEqual(localView.projects.map(pr => pr.id), [localProj]);
 
   action(p, { kind: 'set-scope', scope: 'cloud' });
   const cloudView = model(data, p);
   assert.equal(cloudView.activeScope, 'cloud');
+  assert.ok(cloudView.lines.some(l => l.type === 'group'));
   assert.deepEqual(sessionLines(cloudView).map(l => l.row.id).sort(), [cloudId, remoteId]);
+});
+
+test('活动会话（运行中/当前选中）带着所在文件夹置顶到最顶端', () => {
+  const d = make(4);
+  const p = initial();
+  action(p, { kind: 'create-folder', id: 'f-new', projectId: DEF_ID, name: '新分组', ids: [d.rows[0].id] });
+  action(p, { kind: 'create-folder', id: 'f-old', projectId: DEF_ID, name: '旧分组', ids: [d.rows[3].id] });
+  action(p, { kind: 'set-fold', key: 'folder:f-new', closed: false });
+  action(p, { kind: 'set-fold', key: 'folder:f-old', closed: false });
+
+  // 当旧分组内的会话成为运行中/活动会话时，旧分组应带着它排到最顶端
+  d.rows[3].status = 'running';
+  d.active = d.rows[0].id;
+  const m = model(d, p);
+  const folders = m.lines.filter(l => l.type === 'folder').map(l => l.folder.id);
+  assert.equal(folders[0], 'f-old');
+  assert.equal(m.lines[0].type, 'folder');
+  assert.equal(m.lines[0].folder.id, 'f-old');
+
+  // 全部空闲时，当前选中会话（active）带着所在文件夹排最顶端
+  d.rows[3].status = 'idle';
+  d.active = d.rows[3].id;
+  const m2 = model(d, p);
+  assert.equal(m2.lines[0].type, 'folder');
+  assert.equal(m2.lines[0].folder.id, 'f-old');
 });
 
 test('Pi-Web 对齐：虚拟文件夹默认显示前 3 个（含活跃占位），文件夹内部默认显示前 2 条且支持加载更多与收起', () => {
@@ -249,20 +287,20 @@ test('Pi-Web 对齐：虚拟文件夹默认显示前 3 个（含活跃占位）�
   const idxS0 = m.lines.findIndex(l => l.type === 'session' && l.row.id === 'item-0000');
   const idxF1 = m.lines.findIndex(l => l.type === 'folder' && l.folder.id === 'f1');
   assert.ok(idxS0 >= 0 && idxF1 > idxS0);
-  const groupMore = m.lines.find(l => l.type === 'more' && l.moreKey === 'group:' + DEF_ID);
+  const groupMore = m.lines.find(l => l.type === 'more' && !l.inFolder);
   assert.equal(groupMore.amount, 2);
 
-  // Busy folder (f5) takes one of the 3 folder slots (not adding a 4th slot!)
+  // Busy folder (f5) floats to the very top and takes one of the 3 folder slots
   d.rows[8].status = 'running';
   const mBusy = model(d, p);
-  assert.deepEqual(mBusy.lines.filter(l => l.type === 'folder').map(l => l.folder.id), ['f1', 'f2', 'f5']);
+  assert.deepEqual(mBusy.lines.filter(l => l.type === 'folder').map(l => l.folder.id), ['f5', 'f1', 'f2']);
 
-  // Expand f5 -> only top 2 sessions shown (item-0005 newest + item-0008 running), with indented inner "show more"
+  // Expand f5 -> running session floats first, followed by newest idle session
   p.fold['folder:f5'] = false;
   const mInner = model(d, p);
   assert.deepEqual(
     sessionLines(mInner).filter(l => l.folderId === 'f5').map(l => l.row.id),
-    ['item-0005', 'item-0008']
+    ['item-0008', 'item-0005']
   );
   const innerMore = mInner.lines.find(l => l.type === 'more' && l.moreKey === 'folder:f5');
   assert.ok(innerMore && innerMore.inFolder && innerMore.amount === 2 && !innerMore.less);
@@ -276,7 +314,7 @@ test('Pi-Web 对齐：虚拟文件夹默认显示前 3 个（含活跃占位）�
   // Unread does NOT inflate the 3-folder or 2-session budget
   d.rows[8].status = 'idle';
   d.rows.forEach(r => { r.unread = true; });
-  const mUnread = model(d, p, { more: { ['group:' + DEF_ID]: 20 } });
+  const mUnread = model(d, p, { more: { [groupMore.moreKey]: 20 } });
   assert.equal(mUnread.lines.filter(l => l.type === 'folder').length, 5);
   assert.equal(sessionLines(mUnread).filter(l => l.folderId === 'f5').length, 2);
 });
