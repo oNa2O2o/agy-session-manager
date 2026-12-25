@@ -100,15 +100,15 @@ test('超过六条时显示运行、等待、未读、选中；每次增加二�
   d.active = d.rows[39].id;
   const before = model(d, p);
   const shownIds = sessionLines(before).map(l => l.row.id);
-  // 运行/等待/当前选中自动置顶在前，未读也在可见范围内
+  // 运行/等待自动置顶在前，未读与选中仍在可见范围内
   assert.ok(shownIds.includes(d.rows[11].id));
   assert.ok(shownIds.includes(d.rows[27].id));
   assert.ok(shownIds.includes(d.rows[34].id));
   assert.ok(shownIds.includes(d.rows[39].id));
-  assert.equal(shownIds.length, 7);
+  assert.equal(shownIds.length, 8);
   const more = before.lines.find(l => l.type === 'more');
-  assert.equal(more.amount, 33);
-  assert.equal(sessionLines(model(d, p, { more: { [more.moreKey]: more.next } })).length, 27);
+  assert.equal(more.amount, 32);
+  assert.equal(sessionLines(model(d, p, { more: { [more.moreKey]: more.next } })).length, 28);
 });
 
 test('置顶互斥、归档、恢复、后续活动自动返回', () => {
@@ -242,29 +242,36 @@ test('本地与云端分页隔离：默认仅展示本地会话与项目，切�
   assert.deepEqual(sessionLines(cloudView).map(l => l.row.id).sort(), [cloudId, remoteId]);
 });
 
-test('活动会话（运行中/当前选中）带着所在文件夹置顶到最顶端', () => {
+test('活动会话（运行中/产生新活动）带着所在文件夹稳定置顶，仅点选查看不会临时乱跳', () => {
   const d = make(4);
   const p = initial();
-  action(p, { kind: 'create-folder', id: 'f-new', projectId: DEF_ID, name: '新分组', ids: [d.rows[0].id] });
-  action(p, { kind: 'create-folder', id: 'f-old', projectId: DEF_ID, name: '旧分组', ids: [d.rows[3].id] });
+  // 模拟旧的伪未来 rank（如 3e12 / 2e12）不应压制真实新活动
+  action(p, { kind: 'create-folder', id: 'f-new', projectId: DEF_ID, name: '新分组', ids: [d.rows[0].id], now: now - 50000 });
+  action(p, { kind: 'create-folder', id: 'f-old', projectId: DEF_ID, name: '旧分组', ids: [d.rows[3].id], now: now - 50000 });
+  p.folders['f-new'].rank = 3000000000000;
+  p.folders['f-new'].rankedAt = now - 50000;
   action(p, { kind: 'set-fold', key: 'folder:f-new', closed: false });
   action(p, { kind: 'set-fold', key: 'folder:f-old', closed: false });
 
-  // 当旧分组内的会话成为运行中/活动会话时，旧分组应带着它排到最顶端
-  d.rows[3].status = 'running';
-  d.active = d.rows[0].id;
-  const m = model(d, p);
-  const folders = m.lines.filter(l => l.type === 'folder').map(l => l.folder.id);
-  assert.equal(folders[0], 'f-old');
-  assert.equal(m.lines[0].type, 'folder');
-  assert.equal(m.lines[0].folder.id, 'f-old');
-
-  // 全部空闲时，当前选中会话（active）带着所在文件夹排最顶端
-  d.rows[3].status = 'idle';
+  // 1. 仅选中旧会话（idle）不应导致它临时上移、取消选中又跳回
   d.active = d.rows[3].id;
-  const m2 = model(d, p);
-  assert.equal(m2.lines[0].type, 'folder');
-  assert.equal(m2.lines[0].folder.id, 'f-old');
+  const mSelect = model(d, p, {}, now);
+  assert.equal(mSelect.lines[0].type, 'folder');
+  assert.equal(mSelect.lines[0].folder.id, 'f-new');
+
+  // 2. 当旧分组内的会话进入运行中，旧分组带着它浮到最顶端
+  d.rows[3].status = 'running';
+  d.rows[3].updated = now + 5000;
+  const mRun = model(d, p, {}, now + 5000);
+  assert.equal(mRun.lines[0].type, 'folder');
+  assert.equal(mRun.lines[0].folder.id, 'f-old');
+
+  // 3. 运行结束变回 idle 且切换选中其他会话后，旧分组因最新活跃时间仍稳稳留在最顶端，不跳回
+  d.rows[3].status = 'idle';
+  d.active = d.rows[0].id;
+  const mAfter = model(d, p, {}, now + 6000);
+  assert.equal(mAfter.lines[0].type, 'folder');
+  assert.equal(mAfter.lines[0].folder.id, 'f-old');
 });
 
 test('Pi-Web 对齐：虚拟文件夹默认显示前 3 个（含活跃占位），文件夹内部默认显示前 2 条且支持加载更多与收起', () => {

@@ -162,7 +162,7 @@ export function sessionSortKey(p, row) {
   return typeof rank === 'number' && Number.isFinite(rank) ? rank : row.updated || row.created || 0;
 }
 
-export function folderSortKey(p, folder, members) {
+export function folderSortKey(p, folder, members, now = Date.now()) {
   let latest = -Infinity;
   let base = Number.isFinite(folder.createdAt) ? folder.createdAt : 0;
   for (const m of members) {
@@ -171,13 +171,16 @@ export function folderSortKey(p, folder, members) {
     const k = sessionSortKey(p, m);
     if (k > base) base = k;
   }
-  const hasTimestampRank =
+  // Ignore both legacy small integer ranks (< 1e11) and synthetic future ranks (> now + 1 day)
+  // that would permanently pin old folders above genuinely active/newer sessions.
+  const isPlausibleTimestampRank =
     typeof folder.rank === 'number' &&
     Number.isFinite(folder.rank) &&
-    (folder.rankedAt !== undefined || folder.rank >= FOLDER_TIMESTAMP_RANK_MIN);
-  if (hasTimestampRank) {
+    (folder.rankedAt !== undefined || folder.rank >= FOLDER_TIMESTAMP_RANK_MIN) &&
+    folder.rank <= now + 86400000;
+  if (isPlausibleTimestampRank) {
     const rankedAt = typeof folder.rankedAt === 'number' && Number.isFinite(folder.rankedAt) ? folder.rankedAt : 0;
-    if (latest > rankedAt && latest > folder.rank) return latest;
+    if (latest > rankedAt) return Math.max(latest, base);
     return folder.rank;
   }
   return base;
@@ -838,10 +841,12 @@ export function model(data, p, ui = {}, now = Date.now()) {
     return b.latest - a.latest || a.name.localeCompare(b.name);
   });
 
-  const rowActiveTier = row => (busy(row) ? 2 : row.id === data.active ? 1 : 0);
+  // Only truly active (running/waiting) sessions float above idle ones;
+  // merely clicking/selecting an idle session (data.active) must NOT reorder it temporarily.
+  const rowActiveTier = row => (busy(row) ? 1 : 0);
   const entryActiveTier = e =>
     e.kind === 'session' ? rowActiveTier(e.row) : e.members.reduce((m, r) => Math.max(m, rowActiveTier(r)), 0);
-  const priority = row => (busy(row) ? 0 : row.id === data.active ? 1 : 2);
+  const priority = row => (row.id === data.active ? 0 : busy(row) ? 1 : 2);
 
   const appendEntries = (items, folders, moreKey, fallbackProject, allowEmpty = false) => {
     const folderIds = new Set(folders.map(f => f.id));
@@ -875,7 +880,7 @@ export function model(data, p, ui = {}, now = Date.now()) {
     ungrouped.forEach((row, i) => entries.push({ kind: 'session', row, sortKey: sessionSortKey(p, row), i }));
     activeFolders.forEach((folder, i) => {
       const members = inFolder.get(folder.id) || [];
-      entries.push({ kind: 'folder', folder, members, sortKey: folderSortKey(p, folder, members), i: ungrouped.length + i });
+      entries.push({ kind: 'folder', folder, members, sortKey: folderSortKey(p, folder, members, now), i: ungrouped.length + i });
     });
     entries.sort((a, b) => entryActiveTier(b) - entryActiveTier(a) || b.sortKey - a.sortKey || a.i - b.i);
 
