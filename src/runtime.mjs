@@ -254,15 +254,15 @@ export function runtime(command, css) {
 
   // Dragging any sidebar session onto the Antigravity chat composer inserts a native @conversation mention chip.
   let activeSessionDrag = null;
-  let dragOverCascadeId = null;
+  let dragOverDropId = null;
   const clearChatHighlight = () => {
-    if (dragOverCascadeId !== null) {
+    if (dragOverDropId !== null) {
       setChatDragHighlight(start.store, null);
-      dragOverCascadeId = null;
+      dragOverDropId = null;
     }
   };
 
-  const mentionInChat = (rows, point = null) => {
+  const mentionInChat = async (rows, point = null) => {
     if (smoke || closed || !Array.isArray(rows) || !rows.length) return false;
     const target = resolveComposerTarget(start.store, point);
     if (!target) {
@@ -275,20 +275,13 @@ export function runtime(command, css) {
       return false;
     }
     let okCount = 0;
-    items.forEach((item, idx) => {
-      const fire = () => {
-        if (closed) return;
-        dispatchChatConversationMention(start.store, target, item);
-      };
-      if (idx === 0) {
-        if (dispatchChatConversationMention(start.store, target, item)) okCount++;
-      } else {
-        okCount++;
-        setTimeout(fire, idx * 70);
-      }
-    });
+    for (const item of items) {
+      if (closed) break;
+      const ok = await dispatchChatConversationMention(start.store, target, item);
+      if (ok) okCount++;
+    }
     if (okCount > 0) {
-      const label = items.length === 1 ? `已引用会话「${items[0].title.slice(0, 22)}」` : `已引用 ${items.length} 个会话到对话`;
+      const label = items.length === 1 ? `已引用会话「${items[0].title.slice(0, 22)}」` : `已引用 ${okCount} 个会话到对话`;
       view?.notify(label);
       return true;
     }
@@ -310,9 +303,9 @@ export function runtime(command, css) {
     ev.preventDefault();
     ev.stopPropagation();
     if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
-    if (target.cascadeId && target.cascadeId !== dragOverCascadeId) {
-      setChatDragHighlight(start.store, target.cascadeId);
-      dragOverCascadeId = target.cascadeId;
+    if (target.dropId && target.dropId !== dragOverDropId) {
+      setChatDragHighlight(start.store, target.dropId);
+      dragOverDropId = target.dropId;
     }
   };
 
