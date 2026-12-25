@@ -189,6 +189,46 @@ test('适配器识别默认工作目录、支持新建草稿页（active=null）
   assert.equal(activity({ status: 2, waitingSteps: [{}] }), 'waiting');
 });
 
+test('本地与云端分页隔离：默认仅展示本地会话与项目，切换分页后展示云端/跨设备会话', () => {
+  const localId = 'local-11111111';
+  const cloudId = 'cloud-22222222';
+  const remoteId = 'rc~hostA-v2~33333333';
+  const remoteProj = 'rc~hostA-v2~proj-remote';
+  const localProj = 'proj-local-1';
+  const summaries = {
+    [localId]: { summary: '本地任务', status: 1, cloud: false },
+    [cloudId]: { summary: '云端任务', status: 1, cloud: true },
+    [remoteId]: { summary: '跨设备云端任务', status: 1, cloud: false },
+  };
+  const groups = [
+    { id: localProj, label: '本地项目', kind: 'project', conversationIds: [localId] },
+    { id: 'outside-of-project', label: 'Outside of Project', kind: 'project', conversationIds: [cloudId] },
+    { id: remoteProj, label: '远程项目', kind: 'project', conversationIds: [remoteId] },
+  ];
+  const sidebarProjects = {
+    a: { id: localProj, name: '本地项目', hideWhenEmpty: false, folderUris: [] },
+    b: { id: 'outside-of-project', name: 'Outside of Project', hideWhenEmpty: true, folderUris: [] },
+    c: { id: remoteProj, name: '远程项目', hideWhenEmpty: false, folderUris: [] },
+  };
+  const data = catalog(summaries, groups, sidebarProjects, localId, null, [localId, cloudId, remoteId]);
+  assert.equal(data.rows.find(r => r.id === localId).scope, 'local');
+  assert.equal(data.rows.find(r => r.id === cloudId).scope, 'cloud');
+  assert.equal(data.rows.find(r => r.id === remoteId).scope, 'cloud');
+
+  const p = initial();
+  const localView = model(data, p);
+  assert.equal(localView.activeScope, 'local');
+  assert.equal(localView.totalCount, 3);
+  assert.deepEqual(localView.scopes.map(s => [s.id, s.liveCount]), [['local', 1], ['cloud', 2]]);
+  assert.deepEqual(sessionLines(localView).map(l => l.row.id), [localId]);
+  assert.deepEqual(localView.projects.map(pr => pr.id), [localProj]);
+
+  action(p, { kind: 'set-scope', scope: 'cloud' });
+  const cloudView = model(data, p);
+  assert.equal(cloudView.activeScope, 'cloud');
+  assert.deepEqual(sessionLines(cloudView).map(l => l.row.id).sort(), [cloudId, remoteId]);
+});
+
 test('Pi-Web 对齐：虚拟文件夹默认显示前 3 个（含活跃占位），文件夹内部默认显示前 2 条且支持加载更多与收起', () => {
   assert.equal(FOLDER_LIMIT, 3);
   assert.equal(FOLDER_SESSION_LIMIT, 2);

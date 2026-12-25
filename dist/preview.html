@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-+TUSDJvQBFr1aRlecPMlCdiDIHCgrR5AWjiTmPMoj5A='; base-uri 'none'; form-action 'none'"><title>ASM · 会话侧栏交互预览</title>
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-bi/uvDpyVJpuazDYhpAowPDvhhLkVYM0Ks/7rE9tcBw='; base-uri 'none'; form-action 'none'"><title>ASM · 会话侧栏交互预览</title>
 <style>
 *{box-sizing:border-box}body{--bg:#101114;--paper:#18191d;--fg:#e8ebf1;--muted:#959dab;--line:#ffffff13;--mint:#62d4ad;--accent:#94b6ff;margin:0;background:var(--bg);color:var(--fg);font:14px/1.65 'Segoe UI','Microsoft YaHei UI',sans-serif}body.light{--bg:#f4f6f9;--paper:white;--fg:#1b2233;--muted:#58677d;--line:#1018211c;--mint:#008867;--accent:#215ec4}button{cursor:pointer;color:inherit;border:1px solid var(--line);border-radius:8px;background:transparent;padding:6px 12px;font:inherit;font-size:12px}button:hover{border-color:var(--accent)}nav,.tools,.brand,footer,.top{display:flex;align-items:center;gap:10px}.brand{font-weight:650;letter-spacing:.5px}.brand svg{width:24px;stroke:var(--mint)}nav{justify-content:space-between;padding:0 3%;height:60px;border-bottom:1px solid var(--line)}.note,small,footer,.top{color:var(--muted);font-size:12px}.note{border:1px solid var(--line);padding:2px 7px;border-radius:7px;font-weight:400}main{width:min(1110px,96vw);margin:3vh auto 0;display:grid;grid-template-columns:clamp(265px,28vw,330px) 1fr;background:var(--paper);border:1px solid var(--line);border-radius:16px;overflow:hidden;height:calc(92dvh - 84px);min-height:490px}aside{position:relative;border-right:1px solid var(--line);min-width:0}article{display:flex;flex-direction:column;min-width:0;overflow:auto}.top{padding:17px 22px;border-bottom:1px solid var(--line)}#state{margin-left:auto;color:var(--mint)}.story{margin:auto 0;padding:24px clamp(20px,5vw,72px)}h1{font-size:clamp(22px,2.2vw,32px);line-height:1.35;margin:12px 0 18px;overflow-wrap:anywhere;letter-spacing:-.5px}.label{font-size:11px;color:var(--accent);letter-spacing:1.3px;font-weight:600}.story p{max-width:480px;color:var(--muted);margin:0 0 22px}.examples{display:grid;gap:14px;padding:20px 0;border-top:1px solid var(--line);margin-top:22px}.examples div{display:flex;align-items:center;gap:12px}.examples b{color:var(--muted);font:12px ui-monospace,monospace;letter-spacing:1px}footer{justify-content:center;padding:10px}#again{position:absolute;inset:40% 15% auto}#again[hidden]{display:none}
 @media(max-width:670px){.note,article,footer{display:none}main{grid-template-columns:1fr;height:calc(100dvh - 74px);margin:6px auto}nav{height:52px}.tools{gap:4px}.tools button{padding:5px 7px}}
@@ -17,11 +17,31 @@ const PINNED_LIMIT = 8;
 const SHOW_MORE_STEP = 20;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
+function parseScopeMachineId(id) {
+  const m = /^rc~([^~]+)~/.exec(String(id || ''));
+  return m ? m[1] : null;
+}
+
+function rowScope(row) {
+  if (row?.scope === 'local' || row?.scope === 'cloud') return row.scope;
+  if (row?.cloud) return 'cloud';
+  const mid = row?.machineId || parseScopeMachineId(row?.id) || parseScopeMachineId(row?.projectId);
+  return mid ? 'cloud' : 'local';
+}
+
+function projectScope(pr) {
+  if (pr?.scope === 'local' || pr?.scope === 'cloud' || pr?.scope === 'shared') return pr.scope;
+  if (pr?.id === 'outside-of-project') return 'shared';
+  const mid = pr?.machineId || parseScopeMachineId(pr?.id);
+  return mid ? 'cloud' : 'local';
+}
+
 function initial() {
   return {
     v: 2,
     revision: 0,
     listMode: 'project',
+    activeScope: 'local',
     sessions: {},
     projects: {},
     projectOrder: [],
@@ -52,6 +72,7 @@ function decode(raw) {
     throw Error('配置格式不匹配，保留原数据');
   }
   if (!p.projectOf || typeof p.projectOf !== 'object' || Array.isArray(p.projectOf)) p.projectOf = {};
+  if (p.activeScope !== 'local' && p.activeScope !== 'cloud') p.activeScope = 'local';
   return p;
 }
 
@@ -61,7 +82,7 @@ function migrateV1(old) {
   next.revision = Number.isSafeInteger(old.revision) ? old.revision + 1 : 1;
   if (old.flags && typeof old.flags === 'object') {
     for (const [id, f] of Object.entries(old.flags)) {
-      if (!/^[a-z0-9-]{1,128}$/i.test(id) || !f || typeof f !== 'object') continue;
+      if (!/^[a-z0-9~_-]{1,160}$/i.test(id) || !f || typeof f !== 'object') continue;
       const entry = {};
       if (Number.isFinite(f.pin)) entry.pinnedAt = f.pin;
       if (Number.isFinite(f.archived)) entry.archivedAt = f.archived;
@@ -207,13 +228,16 @@ function snapshotSessions(p, ids) {
 function action(p, a) {
   const now = a.now ?? Date.now();
   const row = a.row;
-  if (row && !/^[a-z0-9-]{1,128}$/i.test(row.id)) throw Error('无效会话');
+  if (row && !/^[a-z0-9~_-]{1,160}$/i.test(row.id)) throw Error('无效会话');
   const getS = id => ({ ...(p.sessions[id] || {}) });
   if (!p.projectOf) p.projectOf = {};
 
   switch (a.kind) {
     case 'list-mode':
       if (a.value === 'project' || a.value === 'recent') p.listMode = a.value;
+      break;
+    case 'set-scope':
+      if (a.scope === 'local' || a.scope === 'cloud') p.activeScope = a.scope;
       break;
     case 'fold': {
       const currentClosed = Object.hasOwn(p.fold, a.key) ? Boolean(p.fold[a.key]) : Boolean(a.defaultClosed);
@@ -567,15 +591,43 @@ function locateSessionTarget(data, p, id, now = Date.now()) {
   };
 }
 
+function computeScopes(data, p, presentedAll = null) {
+  const rows = presentedAll || (data.rows || []).map(r => present(r, p));
+  const hasCloudProject = (data.projects || []).some(pr => projectScope(pr) === 'cloud');
+  const statsOf = scopeId => {
+    let liveCount = 0;
+    let archivedCount = 0;
+    let hasBusy = false;
+    let hasUnread = false;
+    for (const r of rows) {
+      if (rowScope(r) !== scopeId) continue;
+      if (r.archived) archivedCount++;
+      else {
+        liveCount++;
+        if (busy(r)) hasBusy = true;
+        if (r.unread) hasUnread = true;
+      }
+    }
+    return { liveCount, archivedCount, hasBusy, hasUnread };
+  };
+  const localStats = statsOf('local');
+  const cloudStats = statsOf('cloud');
+  const scopes = [{ id: 'local', label: '本地', ...localStats }];
+  if (hasCloudProject || cloudStats.liveCount > 0 || cloudStats.archivedCount > 0) {
+    scopes.push({ id: 'cloud', label: '云端', ...cloudStats });
+  }
+  return scopes;
+}
+
 function model(data, p, ui = {}, now = Date.now()) {
   const terms = parseSearchTerms(ui.query);
   const filter = ui.filter || '';
   const searching = terms.length > 0 || Boolean(filter);
   const openedSet = ui.openedProjects || new Set();
 
-  const projectMap = new Map();
+  const fullProjectMap = new Map();
   for (const pr of data.projects || []) {
-    projectMap.set(pr.id, {
+    fullProjectMap.set(pr.id, {
       id: pr.id,
       defaultName: pr.name,
       name: p.projectNames[pr.id] || pr.name,
@@ -584,11 +636,13 @@ function model(data, p, ui = {}, now = Date.now()) {
       pinnedAt: p.projects[pr.id]?.pinnedAt || 0,
       isDefault: Boolean(pr.isDefault),
       kind: pr.kind || 'project',
+      scope: projectScope(pr),
     });
   }
   for (const r of data.rows) {
-    if (!projectMap.has(r.projectId)) {
-      projectMap.set(r.projectId, {
+    if (!fullProjectMap.has(r.projectId)) {
+      const ps = r.projectId === 'outside-of-project' ? 'shared' : rowScope(r);
+      fullProjectMap.set(r.projectId, {
         id: r.projectId,
         defaultName: r.project,
         name: p.projectNames[r.projectId] || r.project,
@@ -597,14 +651,37 @@ function model(data, p, ui = {}, now = Date.now()) {
         pinnedAt: p.projects[r.projectId]?.pinnedAt || 0,
         isDefault: false,
         kind: 'project',
+        scope: ps,
       });
     }
   }
-  const validProjectIds = new Set(projectMap.keys());
-  const all = data.rows.map(r => present(r, p, validProjectIds));
+  const validProjectIds = new Set(fullProjectMap.keys());
+  const allUnscoped = data.rows.map(r => {
+    const pr = present(r, p, validProjectIds);
+    pr.scope = rowScope(r);
+    return pr;
+  });
+  const totalCount = allUnscoped.filter(r => !r.archived).length;
+  const scopes = computeScopes(data, p, allUnscoped);
+  const requestedScope = ui.scope || p.activeScope || 'local';
+  const activeScope = scopes.some(s => s.id === requestedScope) ? requestedScope : 'local';
+
+  const projectMap = new Map();
+  for (const [pid, pr] of fullProjectMap.entries()) {
+    if (pr.scope === activeScope || pr.scope === 'shared') projectMap.set(pid, pr);
+  }
+  const all = allUnscoped.filter(r => r.scope === activeScope);
+  for (const r of all) {
+    if (!projectMap.has(r.projectId) && fullProjectMap.has(r.projectId)) {
+      projectMap.set(r.projectId, fullProjectMap.get(r.projectId));
+    }
+  }
 
   const activeRow = all.find(r => r.id === data.active);
-  const currentProjectId = activeRow?.projectId || data.activeProjectId || data.defaultProjectId || null;
+  const currentProjectId =
+    activeRow?.projectId ||
+    (data.activeProjectId && projectMap.has(data.activeProjectId) ? data.activeProjectId : null) ||
+    (data.defaultProjectId && projectMap.has(data.defaultProjectId) ? data.defaultProjectId : null);
   for (const pr of projectMap.values()) pr.current = pr.id === currentProjectId;
 
   const matches = r => {
@@ -649,7 +726,7 @@ function model(data, p, ui = {}, now = Date.now()) {
       }
       count += g.items.length;
     });
-    return { lines, projects: groups.map(g => g.project), hiddenProjects: [], archiveCount: archivedAll.length, count, orderKeys: [] };
+    return { lines, projects: groups.map(g => g.project), hiddenProjects: [], archiveCount: archivedAll.length, count, totalCount, scopes, activeScope, orderKeys: [] };
   }
 
   const lines = [];
@@ -719,7 +796,7 @@ function model(data, p, ui = {}, now = Date.now()) {
       lines.push({ type: 'footer-open', key: 'footer-open' });
       if (archivedAll.length > 0) lines.push({ type: 'footer-archived', key: 'footer-archived', count: archivedAll.length });
     }
-    return { lines, projects: [...projectMap.values()], hiddenProjects: [], archiveCount: archivedAll.length, count: matchedCount, orderKeys: [] };
+    return { lines, projects: [...projectMap.values()], hiddenProjects: [], archiveCount: archivedAll.length, count: matchedCount, totalCount, scopes, activeScope, orderKeys: [] };
   }
 
   // 3. Project groups mode (strict Pi-Web visibility: live sessions / pinned / current / default / has folders / explicitly opened)
@@ -909,6 +986,9 @@ function model(data, p, ui = {}, now = Date.now()) {
     hiddenProjects,
     archiveCount: archivedAll.length,
     count: matchedCount,
+    totalCount,
+    scopes,
+    activeScope,
     orderKeys: visibleProjects.map(pr => pr.id),
   };
 }
@@ -936,6 +1016,8 @@ const paths = {
   close: 'M18 6L6 18M6 6l12 12',
   shield: 'M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z',
   at: 'M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0 M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94',
+  laptop: 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9H4V6z M2 18h20',
+  cloud: 'M7 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17.3 9a3.5 3.5 0 0 1 .7 6.93H7z',
 };
 
 function el(tag, cls, text) {
@@ -997,11 +1079,12 @@ function sidebar(root, css, opt) {
   let renaming = null; // { kind: 'folder'|'project'|'session', id, value, defaultName? }
   let picked = null; // { projectId, ids: Set<string>, anchorId }
   const openedProjects = new Set();
-  const ui = { query: '', filter: '', more: {}, archive: false, searchOpen: false, openedProjects };
+  const ui = { query: '', filter: '', more: {}, archive: false, searchOpen: false, openedProjects, scope: null };
 
   const style = el('style', '', css);
   const panel = el('section', 'asm');
   const toolbar = el('div', 'toolbar');
+  const scopeTabs = el('div', 'scope-tabs');
   const bar = el('div', 'bar');
   const selBar = el('div', 'sel-bar');
   const query = el('input');
@@ -1010,10 +1093,13 @@ function sidebar(root, css, opt) {
   const scroller = el('div', 'scroll');
   const spacer = el('div', 'spacer');
 
+  scopeTabs.hidden = true;
+  scopeTabs.setAttribute('role', 'tablist');
+  scopeTabs.setAttribute('aria-label', '本地与云端分页');
   bar.hidden = true;
   selBar.hidden = true;
   root.append(style, panel);
-  panel.append(toolbar, bar, selBar, scroller);
+  panel.append(toolbar, scopeTabs, bar, selBar, scroller);
   scroller.append(spacer);
   bar.append(icon('search'), query, filter, closeSearchBtn);
 
@@ -1238,7 +1324,63 @@ function sidebar(root, css, opt) {
     popupAt(anchorPoint, entries);
   }
 
+  function defaultProjectIdForCurrentScope() {
+    const scope = tree?.activeScope || 'local';
+    const list = (data.projects || []).filter(pr => {
+      const ps = projectScope(pr);
+      return ps === scope && pr.id !== 'outside-of-project' && pr.kind !== 'standalone';
+    });
+    if (list.length) {
+      const def = list.find(pr => pr.isDefault || pr.name === 'Antigravity工作目录');
+      return (def || list[0]).id;
+    }
+    return data.defaultProjectId;
+  }
+
   let controlsSig = '';
+  let tabsSig = '';
+  function renderScopeTabs() {
+    const scopes = tree.scopes || [];
+    if (scopes.length <= 1) {
+      scopeTabs.hidden = true;
+      tabsSig = '';
+      return;
+    }
+    scopeTabs.hidden = false;
+    const sig = [
+      tree.activeScope,
+      ...scopes.map(s => `${s.id}:${s.liveCount}:${s.hasBusy ? 1 : 0}:${s.hasUnread ? 1 : 0}`),
+    ].join('|');
+    if (tabsSig === sig) return;
+    tabsSig = sig;
+    scopeTabs.replaceChildren();
+    for (const sc of scopes) {
+      const isActive = sc.id === tree.activeScope;
+      const tab = el('button', 'scope-tab' + (isActive ? ' active' : ''));
+      tab.type = 'button';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-selected', String(isActive));
+      tab.title = `${sc.label}（${sc.liveCount} 条会话）`;
+      tab.append(
+        icon(sc.id === 'cloud' ? 'cloud' : 'laptop'),
+        el('span', 'tab-label', sc.label),
+        el('span', 'tab-count', String(sc.liveCount))
+      );
+      if (!isActive && (sc.hasBusy || sc.hasUnread)) {
+        tab.append(el('span', 'tab-dot' + (sc.hasBusy ? ' busy' : '')));
+      }
+      tab.onclick = () => {
+        if (sc.id === tree.activeScope) return;
+        clearPick();
+        cancelMenu();
+        ui.scope = sc.id;
+        scroller.scrollTop = 0;
+        apply({ kind: 'set-scope', scope: sc.id });
+      };
+      scopeTabs.append(tab);
+    }
+  }
+
   function renderChrome() {
     const sig = [ui.archive, tree.archiveCount, p.listMode, ui.searchOpen, armorState, armorBusy].join(':');
     if (controlsSig === sig) return;
@@ -1279,7 +1421,7 @@ function sidebar(root, css, opt) {
         toolbar.append(armorBtn);
       }
       if (opt.newInProject) {
-        toolbar.append(btn('新建会话', () => opt.newInProject(data.defaultProjectId), 'ico', 'plus'));
+        toolbar.append(btn('新建会话', () => opt.newInProject(defaultProjectIdForCurrentScope()), 'ico', 'plus'));
       }
       toolbar.append(
         btn(
@@ -2208,6 +2350,14 @@ function sidebar(root, css, opt) {
     ui.archive = false;
     controlsSig = '';
     refresh();
+    const targetRow = (data.rows || []).find(r => r.id === data.active);
+    if (targetRow) {
+      const targetScope = rowScope(targetRow);
+      if (tree.scopes?.length > 1 && tree.activeScope !== targetScope) {
+        ui.scope = targetScope;
+        await apply({ kind: 'set-scope', scope: targetScope });
+      }
+    }
     const loc = locateSessionTarget(data, p, data.active);
     if (!loc) {
       tip('当前会话尚未进入列表');
@@ -2235,6 +2385,7 @@ function sidebar(root, css, opt) {
     }
     spacer.style.height = height + 'px';
     renderChrome();
+    renderScopeTabs();
     updateSelBar();
     draw(true);
     if (!renaming && !ui.archive && !ui.query && !ui.filter && p.listMode === 'project') {
@@ -2316,7 +2467,7 @@ function sidebar(root, css, opt) {
     },
     stats() {
       return {
-        count: tree.count,
+        count: tree.totalCount ?? tree.count,
         groups: tree.projects.length,
         rendered: spacer.querySelectorAll('.line').length,
       };
@@ -2473,4 +2624,4 @@ function demo(css) {
   load();
 }
 
-demo(":host{display:block;position:absolute;inset:0;z-index:6;min-width:0;isolation:isolate;--panel:var(--asm-bg,#111114);--text:#e6e7eb;--muted:#9da0ac;--dim:#767a88;--line:#ffffff12;--hover:#ffffff0e;--on:#93baff18;--picked:#93baff24;--accent:#8ab4f8;--card:#222328;--warn:#f3b858;--red:#f38989;color-scheme:dark}\n:host([light]){color-scheme:light;--panel:var(--asm-bg,#f7f8fa);--text:#1f2329;--muted:#555e6d;--dim:#757e8e;--line:#17233114;--hover:#1723310a;--on:#2468e514;--picked:#2468e522;--accent:#2764c8;--card:#ffffff;--warn:#ad6800;--red:#be4242}\n*{box-sizing:border-box}\n[hidden]{display:none !important}\nbutton,input,select{font:inherit;color:inherit;border:0;background:none;outline:none;min-width:0}\nbutton,select{cursor:pointer}\nbutton{border-radius:6px;padding:0 6px}\nbutton:hover,select:hover{background:var(--hover);color:var(--text)}\nbutton:focus-visible,input:focus-visible,select:focus-visible{outline:1.5px solid var(--accent);outline-offset:-1.5px}\nbutton:disabled{opacity:.4;cursor:default;pointer-events:none}\nsvg{width:14px;height:14px;flex:none;pointer-events:none}\n.asm{position:absolute;inset:0;display:flex;flex-direction:column;background:var(--panel);color:var(--text);font:12px/1.4 'Segoe UI','Microsoft Yahei UI',sans-serif;user-select:none;overflow:hidden}\n.toolbar,.bar,.group,.folder,.line,.more,.empty-group,.section,.foot-item,.ico,.tag,.actions,.hint,.choice,.inline-edit{display:flex;align-items:center}\n.ico{justify-content:center;flex:none;width:24px;height:24px;padding:0;color:var(--dim);border-radius:6px}\n.ico:hover{color:var(--text);background:var(--hover)}\n.ico.on{background:var(--hover);color:var(--text)}\n.armor-pill{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:500;flex:none;color:var(--muted);border:1px solid var(--line);background:var(--hover);white-space:nowrap}\n.armor-pill:hover{color:var(--text);border-color:var(--muted)}\n.armor-pill svg{width:12px;height:12px}\n.armor-pill.armor-on{color:var(--warn);border-color:#f3b85866;background:#f3b8581f}\n.armor-pill.armor-on:hover{color:var(--warn);background:#f3b85830}\n.toolbar{gap:2px;padding:2px 6px 4px;height:30px;flex:none;border-bottom:1px solid var(--line)}\n.toolbar-label{flex:1;padding-left:6px;font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.bar{margin:6px 8px 4px;color:var(--muted);background:var(--hover);border:1px solid var(--line);border-radius:7px;padding:0 4px 0 8px;gap:4px;flex:none}\n.bar input{flex:1;height:26px;color:var(--text);outline:0}\n.bar:focus-within{border-color:var(--accent)}\n.bar input::placeholder{color:var(--dim)}\n.bar select{font-size:11px;max-width:60px;height:20px;border-radius:4px;color:var(--muted)}\n.bar select option{background:var(--card);color:var(--text)}\n.sel-bar{margin:2px 8px 4px;padding:4px 8px;border-radius:6px;background:var(--picked);display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--text);flex:none}\n.sel-bar button{font-size:11px;color:var(--accent);padding:2px 6px}\n.scroll{flex:1;overflow-y:auto;position:relative;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent;padding-top:4px;padding-bottom:10px}\n.spacer{position:relative}\n.cell{position:absolute;left:6px;right:6px}\n.group,.folder,.line,.section,.empty-group,.foot-item{height:28px;border-radius:7px;position:relative;gap:2px}\n.group,.section{color:var(--muted);font-weight:600}\n.section{font-size:11px;letter-spacing:.04em}\n.group.current .choice,.group:hover .choice,.section:hover .choice{color:var(--text)}\n.group:hover,.folder:hover,.line:hover,.line:focus-within,.section:hover,.foot-item:hover{background:var(--hover)}\n.folder .choice{padding-left:16px;gap:4px;color:var(--muted);font-weight:500}\n.folder:hover .choice{color:var(--text)}\n.folder .f-count{color:var(--dim);font-size:11px;font-weight:400;margin-left:2px;flex:none;font-variant-numeric:tabular-nums}\n.folder .choice svg.chev,.group .choice svg.chev,.section .choice svg.chev{width:12px;height:12px;color:var(--dim)}\n.group:hover .choice svg.chev,.folder:hover .choice svg.chev,.section:hover .choice svg.chev{color:var(--muted)}\n.line.current{background:var(--on)}\n.line.current:before{content:'';position:absolute;left:0;top:7px;bottom:7px;width:3px;border-radius:3px;background:var(--accent)}\n.line.picked{background:var(--picked);box-shadow:inset 0 0 0 1px var(--accent)}\n.choice{height:100%;flex:1;text-align:left;gap:5px;overflow:hidden;padding:0 6px 0 20px;width:0}\n.line.in-folder .choice{padding-left:34px}\n.group .choice,.section .choice{padding-left:5px;gap:4px}\n.foot-item .choice{padding-left:5px;gap:6px;color:var(--dim);font-weight:400}\n.foot-item:hover .choice{color:var(--text)}\n.foot-item .choice svg{width:13px;height:13px;color:var(--dim)}\n.foot-item:hover .choice svg{color:var(--muted)}\n.foot-item .arrow{margin-left:auto;width:12px;height:12px;color:var(--dim)}\n.choice:hover{background:none}\n.name,.meta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.name{flex:auto;min-width:0}\n.folder .name{flex:0 1 auto}\n.meta{font-size:11px;color:var(--dim);max-width:38%;font-weight:400;flex-shrink:0;font-variant-numeric:tabular-nums}\n.current .name{font-weight:500}\n.pin-mark{width:10px;height:10px;color:var(--dim);flex:none;margin-left:3px}\n.actions{display:none;padding-right:2px;gap:1px;flex:none}\n.line:is(:hover,:focus-within) .actions,.group:is(:hover,:focus-within) .actions,.folder:is(:hover,:focus-within) .actions{display:flex}\n.line:is(:hover,:focus-within) .meta:not(.keep-running),.folder:is(:hover,:focus-within) .summary,.group:is(:hover,:focus-within) .summary{display:none}\n.summary{display:flex;align-items:center;gap:4px;padding-right:4px;flex:none}\n.tag{position:relative;display:inline-flex;align-items:center;margin:0 2px;gap:3px;font-size:10px;font-weight:500}\n.tag:before{content:'';background:currentColor;border-radius:100%;width:6px;height:6px}\n/* Pi-Web #2198: unread dot breathes three times and rests; awaiting-input breathes until answered. */\n.tag.unread:after,.tag.waiting:after{content:'';position:absolute;left:-3px;top:50%;width:12px;height:12px;margin-top:-6px;border:1.4px solid currentColor;border-radius:50%;opacity:0;pointer-events:none}\n.tag.unread:after{animation:status-pulse 1.6s ease-in-out 3}\n.tag.waiting:after{animation:status-pulse 1.6s ease-in-out infinite}\n.unread{color:var(--accent)}\n.waiting{color:var(--warn)}\n.error{color:var(--red)}\n.unknown{color:var(--dim)}\n.unknown:before{content:'?';font-size:11px;background:none;line-height:6px}\n.running{color:var(--accent)}\n.running:before{width:10px;height:10px;background:none;border:1.5px solid currentColor;border-right-color:transparent;animation:spin 1.1s linear infinite}\n@keyframes spin{to{transform:rotate(360deg)}}\n@keyframes status-pulse{0%{transform:scale(.6);opacity:.65}70%{transform:scale(1.25);opacity:0}100%{transform:scale(1.25);opacity:0}}\n@media(prefers-reduced-motion:reduce){.running:before,.tag.unread:after,.tag.waiting:after{animation:none}}\n.more{height:24px;color:var(--dim);font-size:11px;padding-left:20px;gap:6px}\n.more.in-folder{padding-left:34px}\n.more button{height:22px;padding:0 4px;color:var(--dim)}\n.more button:hover{color:var(--text)}\n.empty-group{padding:0 6px 0 20px;color:var(--dim);font-size:11px;gap:6px}\n.empty-group .empty-acts{margin-left:auto;display:flex;gap:2px}\n.empty-group button{height:22px;padding:0 6px;font-size:11px;color:var(--muted)}\n.empty-group button:hover{color:var(--text)}\n.inline-edit{flex:1;padding:0 4px 0 16px;gap:3px}\n.group .inline-edit{padding-left:20px}\n.line.in-folder .inline-edit{padding-left:34px}\n.inline-edit input{flex:1;height:22px;padding:0 6px;border:1px solid var(--accent);border-radius:5px;background:var(--panel);color:var(--text);font-size:12px}\n.menu{position:absolute;z-index:20;width:min(216px,94%);padding:4px;border:1px solid var(--line);border-radius:10px;background:var(--card);box-shadow:0 8px 28px #0006;max-height:88%;overflow:auto}\n.menu button{display:flex;flex-direction:column;align-items:flex-start;text-align:left;padding:6px 9px;width:100%;border-radius:6px;gap:1px;color:var(--text)}\n.menu button .m-row{display:flex;align-items:center;gap:7px;width:100%}\n.menu button .m-note{font-size:10.5px;color:var(--dim);padding-left:21px}\n.menu button.danger{color:var(--red)}\n.menu hr{border:0;border-top:1px solid var(--line);margin:4px 2px}\n.menu-head{padding:4px 9px 2px;font-size:10.5px;color:var(--dim);font-weight:600}\n.hint{position:absolute;left:8px;right:8px;bottom:10px;z-index:15;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--card);box-shadow:0 4px 22px #0005;border:1px solid var(--line);border-radius:8px;font-size:12px}\n.hint button{color:var(--accent);white-space:nowrap;font-weight:600}\n.empty{color:var(--muted);text-align:center;padding:32px 10px}\n.drop-before::after,.drop-after::after{content:'';position:absolute;left:16px;right:6px;height:2px;background:var(--accent);pointer-events:none;border-radius:2px;z-index:5}\n.drop-before::after{top:-1px}\n.drop-after::after{bottom:-1px}\n.drop-before::before,.drop-after::before{content:'';position:absolute;left:13px;width:6px;height:6px;border-radius:50%;background:var(--accent);pointer-events:none;z-index:6}\n.drop-before::before{top:-3px}\n.drop-after::before{bottom:-3px}\n.drop-into{background:var(--on) !important;box-shadow:inset 0 0 0 1.5px var(--accent)}\n.grow{flex:1;font-weight:600;padding-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n")})()</script></body></html>
+demo(":host{display:block;position:absolute;inset:0;z-index:6;min-width:0;isolation:isolate;--panel:var(--asm-bg,#111114);--text:#e6e7eb;--muted:#9da0ac;--dim:#767a88;--line:#ffffff12;--hover:#ffffff0e;--on:#93baff18;--picked:#93baff24;--accent:#8ab4f8;--card:#222328;--warn:#f3b858;--red:#f38989;color-scheme:dark}\n:host([light]){color-scheme:light;--panel:var(--asm-bg,#f7f8fa);--text:#1f2329;--muted:#555e6d;--dim:#757e8e;--line:#17233114;--hover:#1723310a;--on:#2468e514;--picked:#2468e522;--accent:#2764c8;--card:#ffffff;--warn:#ad6800;--red:#be4242}\n*{box-sizing:border-box}\n[hidden]{display:none !important}\nbutton,input,select{font:inherit;color:inherit;border:0;background:none;outline:none;min-width:0}\nbutton,select{cursor:pointer}\nbutton{border-radius:6px;padding:0 6px}\nbutton:hover,select:hover{background:var(--hover);color:var(--text)}\nbutton:focus-visible,input:focus-visible,select:focus-visible{outline:1.5px solid var(--accent);outline-offset:-1.5px}\nbutton:disabled{opacity:.4;cursor:default;pointer-events:none}\nsvg{width:14px;height:14px;flex:none;pointer-events:none}\n.asm{position:absolute;inset:0;display:flex;flex-direction:column;background:var(--panel);color:var(--text);font:12px/1.4 'Segoe UI','Microsoft Yahei UI',sans-serif;user-select:none;overflow:hidden}\n.toolbar,.bar,.group,.folder,.line,.more,.empty-group,.section,.foot-item,.ico,.tag,.actions,.hint,.choice,.inline-edit{display:flex;align-items:center}\n.ico{justify-content:center;flex:none;width:24px;height:24px;padding:0;color:var(--dim);border-radius:6px}\n.ico:hover{color:var(--text);background:var(--hover)}\n.ico.on{background:var(--hover);color:var(--text)}\n.armor-pill{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:500;flex:none;color:var(--muted);border:1px solid var(--line);background:var(--hover);white-space:nowrap}\n.armor-pill:hover{color:var(--text);border-color:var(--muted)}\n.armor-pill svg{width:12px;height:12px}\n.armor-pill.armor-on{color:var(--warn);border-color:#f3b85866;background:#f3b8581f}\n.armor-pill.armor-on:hover{color:var(--warn);background:#f3b85830}\n.toolbar{gap:2px;padding:2px 6px 4px;height:30px;flex:none;border-bottom:1px solid var(--line)}\n.toolbar-label{flex:1;padding-left:6px;font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.scope-tabs{display:flex;align-items:center;gap:4px;padding:5px 8px;border-bottom:1px solid var(--line);flex:none}\n.scope-tab{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex:1;min-width:0;height:24px;padding:0 8px;border-radius:6px;font-size:11px;font-weight:500;color:var(--muted);background:transparent;border:1px solid transparent;white-space:nowrap;transition:background .12s,color .12s,border-color .12s}\n.scope-tab:hover{color:var(--text);background:var(--hover)}\n.scope-tab.active{color:var(--text);background:var(--on);border-color:#8ab4f844;font-weight:600}\n:host([light]) .scope-tab.active{border-color:#2764c844}\n.scope-tab svg{width:12px;height:12px;flex:none;opacity:.85}\n.scope-tab .tab-count{font-size:10px;color:var(--dim);font-weight:500;font-variant-numeric:tabular-nums;padding:0 5px;border-radius:999px;background:var(--hover)}\n.scope-tab.active .tab-count{color:var(--accent);background:#8ab4f81a}\n.scope-tab .tab-dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--accent)}\n.scope-tab .tab-dot.busy{background:var(--warn)}\n.bar{margin:6px 8px 4px;color:var(--muted);background:var(--hover);border:1px solid var(--line);border-radius:7px;padding:0 4px 0 8px;gap:4px;flex:none}\n.bar input{flex:1;height:26px;color:var(--text);outline:0}\n.bar:focus-within{border-color:var(--accent)}\n.bar input::placeholder{color:var(--dim)}\n.bar select{font-size:11px;max-width:60px;height:20px;border-radius:4px;color:var(--muted)}\n.bar select option{background:var(--card);color:var(--text)}\n.sel-bar{margin:2px 8px 4px;padding:4px 8px;border-radius:6px;background:var(--picked);display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--text);flex:none}\n.sel-bar button{font-size:11px;color:var(--accent);padding:2px 6px}\n.scroll{flex:1;overflow-y:auto;position:relative;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent;padding-top:4px;padding-bottom:10px}\n.spacer{position:relative}\n.cell{position:absolute;left:6px;right:6px}\n.group,.folder,.line,.section,.empty-group,.foot-item{height:28px;border-radius:7px;position:relative;gap:2px}\n.group,.section{color:var(--muted);font-weight:600}\n.section{font-size:11px;letter-spacing:.04em}\n.group.current .choice,.group:hover .choice,.section:hover .choice{color:var(--text)}\n.group:hover,.folder:hover,.line:hover,.line:focus-within,.section:hover,.foot-item:hover{background:var(--hover)}\n.folder .choice{padding-left:16px;gap:4px;color:var(--muted);font-weight:500}\n.folder:hover .choice{color:var(--text)}\n.folder .f-count{color:var(--dim);font-size:11px;font-weight:400;margin-left:2px;flex:none;font-variant-numeric:tabular-nums}\n.folder .choice svg.chev,.group .choice svg.chev,.section .choice svg.chev{width:12px;height:12px;color:var(--dim)}\n.group:hover .choice svg.chev,.folder:hover .choice svg.chev,.section:hover .choice svg.chev{color:var(--muted)}\n.line.current{background:var(--on)}\n.line.current:before{content:'';position:absolute;left:0;top:7px;bottom:7px;width:3px;border-radius:3px;background:var(--accent)}\n.line.picked{background:var(--picked);box-shadow:inset 0 0 0 1px var(--accent)}\n.choice{height:100%;flex:1;text-align:left;gap:5px;overflow:hidden;padding:0 6px 0 20px;width:0}\n.line.in-folder .choice{padding-left:34px}\n.group .choice,.section .choice{padding-left:5px;gap:4px}\n.foot-item .choice{padding-left:5px;gap:6px;color:var(--dim);font-weight:400}\n.foot-item:hover .choice{color:var(--text)}\n.foot-item .choice svg{width:13px;height:13px;color:var(--dim)}\n.foot-item:hover .choice svg{color:var(--muted)}\n.foot-item .arrow{margin-left:auto;width:12px;height:12px;color:var(--dim)}\n.choice:hover{background:none}\n.name,.meta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.name{flex:auto;min-width:0}\n.folder .name{flex:0 1 auto}\n.meta{font-size:11px;color:var(--dim);max-width:38%;font-weight:400;flex-shrink:0;font-variant-numeric:tabular-nums}\n.current .name{font-weight:500}\n.pin-mark{width:10px;height:10px;color:var(--dim);flex:none;margin-left:3px}\n.actions{display:none;padding-right:2px;gap:1px;flex:none}\n.line:is(:hover,:focus-within) .actions,.group:is(:hover,:focus-within) .actions,.folder:is(:hover,:focus-within) .actions{display:flex}\n.line:is(:hover,:focus-within) .meta:not(.keep-running),.folder:is(:hover,:focus-within) .summary,.group:is(:hover,:focus-within) .summary{display:none}\n.summary{display:flex;align-items:center;gap:4px;padding-right:4px;flex:none}\n.tag{position:relative;display:inline-flex;align-items:center;margin:0 2px;gap:3px;font-size:10px;font-weight:500}\n.tag:before{content:'';background:currentColor;border-radius:100%;width:6px;height:6px}\n/* Pi-Web #2198: unread dot breathes three times and rests; awaiting-input breathes until answered. */\n.tag.unread:after,.tag.waiting:after{content:'';position:absolute;left:-3px;top:50%;width:12px;height:12px;margin-top:-6px;border:1.4px solid currentColor;border-radius:50%;opacity:0;pointer-events:none}\n.tag.unread:after{animation:status-pulse 1.6s ease-in-out 3}\n.tag.waiting:after{animation:status-pulse 1.6s ease-in-out infinite}\n.unread{color:var(--accent)}\n.waiting{color:var(--warn)}\n.error{color:var(--red)}\n.unknown{color:var(--dim)}\n.unknown:before{content:'?';font-size:11px;background:none;line-height:6px}\n.running{color:var(--accent)}\n.running:before{width:10px;height:10px;background:none;border:1.5px solid currentColor;border-right-color:transparent;animation:spin 1.1s linear infinite}\n@keyframes spin{to{transform:rotate(360deg)}}\n@keyframes status-pulse{0%{transform:scale(.6);opacity:.65}70%{transform:scale(1.25);opacity:0}100%{transform:scale(1.25);opacity:0}}\n@media(prefers-reduced-motion:reduce){.running:before,.tag.unread:after,.tag.waiting:after{animation:none}}\n.more{height:24px;color:var(--dim);font-size:11px;padding-left:20px;gap:6px}\n.more.in-folder{padding-left:34px}\n.more button{height:22px;padding:0 4px;color:var(--dim)}\n.more button:hover{color:var(--text)}\n.empty-group{padding:0 6px 0 20px;color:var(--dim);font-size:11px;gap:6px}\n.empty-group .empty-acts{margin-left:auto;display:flex;gap:2px}\n.empty-group button{height:22px;padding:0 6px;font-size:11px;color:var(--muted)}\n.empty-group button:hover{color:var(--text)}\n.inline-edit{flex:1;padding:0 4px 0 16px;gap:3px}\n.group .inline-edit{padding-left:20px}\n.line.in-folder .inline-edit{padding-left:34px}\n.inline-edit input{flex:1;height:22px;padding:0 6px;border:1px solid var(--accent);border-radius:5px;background:var(--panel);color:var(--text);font-size:12px}\n.menu{position:absolute;z-index:20;width:min(216px,94%);padding:4px;border:1px solid var(--line);border-radius:10px;background:var(--card);box-shadow:0 8px 28px #0006;max-height:88%;overflow:auto}\n.menu button{display:flex;flex-direction:column;align-items:flex-start;text-align:left;padding:6px 9px;width:100%;border-radius:6px;gap:1px;color:var(--text)}\n.menu button .m-row{display:flex;align-items:center;gap:7px;width:100%}\n.menu button .m-note{font-size:10.5px;color:var(--dim);padding-left:21px}\n.menu button.danger{color:var(--red)}\n.menu hr{border:0;border-top:1px solid var(--line);margin:4px 2px}\n.menu-head{padding:4px 9px 2px;font-size:10.5px;color:var(--dim);font-weight:600}\n.hint{position:absolute;left:8px;right:8px;bottom:10px;z-index:15;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--card);box-shadow:0 4px 22px #0005;border:1px solid var(--line);border-radius:8px;font-size:12px}\n.hint button{color:var(--accent);white-space:nowrap;font-weight:600}\n.empty{color:var(--muted);text-align:center;padding:32px 10px}\n.drop-before::after,.drop-after::after{content:'';position:absolute;left:16px;right:6px;height:2px;background:var(--accent);pointer-events:none;border-radius:2px;z-index:5}\n.drop-before::after{top:-1px}\n.drop-after::after{bottom:-1px}\n.drop-before::before,.drop-after::before{content:'';position:absolute;left:13px;width:6px;height:6px;border-radius:50%;background:var(--accent);pointer-events:none;z-index:6}\n.drop-before::before{top:-3px}\n.drop-after::before{bottom:-3px}\n.drop-into{background:var(--on) !important;box-shadow:inset 0 0 0 1.5px var(--accent)}\n.grow{flex:1;font-weight:600;padding-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n")})()</script></body></html>

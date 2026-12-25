@@ -11,11 +11,31 @@ export const PINNED_LIMIT = 8;
 export const SHOW_MORE_STEP = 20;
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
+export function parseScopeMachineId(id) {
+  const m = /^rc~([^~]+)~/.exec(String(id || ''));
+  return m ? m[1] : null;
+}
+
+export function rowScope(row) {
+  if (row?.scope === 'local' || row?.scope === 'cloud') return row.scope;
+  if (row?.cloud) return 'cloud';
+  const mid = row?.machineId || parseScopeMachineId(row?.id) || parseScopeMachineId(row?.projectId);
+  return mid ? 'cloud' : 'local';
+}
+
+export function projectScope(pr) {
+  if (pr?.scope === 'local' || pr?.scope === 'cloud' || pr?.scope === 'shared') return pr.scope;
+  if (pr?.id === 'outside-of-project') return 'shared';
+  const mid = pr?.machineId || parseScopeMachineId(pr?.id);
+  return mid ? 'cloud' : 'local';
+}
+
 export function initial() {
   return {
     v: 2,
     revision: 0,
     listMode: 'project',
+    activeScope: 'local',
     sessions: {},
     projects: {},
     projectOrder: [],
@@ -46,6 +66,7 @@ export function decode(raw) {
     throw Error('配置格式不匹配，保留原数据');
   }
   if (!p.projectOf || typeof p.projectOf !== 'object' || Array.isArray(p.projectOf)) p.projectOf = {};
+  if (p.activeScope !== 'local' && p.activeScope !== 'cloud') p.activeScope = 'local';
   return p;
 }
 
@@ -55,7 +76,7 @@ function migrateV1(old) {
   next.revision = Number.isSafeInteger(old.revision) ? old.revision + 1 : 1;
   if (old.flags && typeof old.flags === 'object') {
     for (const [id, f] of Object.entries(old.flags)) {
-      if (!/^[a-z0-9-]{1,128}$/i.test(id) || !f || typeof f !== 'object') continue;
+      if (!/^[a-z0-9~_-]{1,160}$/i.test(id) || !f || typeof f !== 'object') continue;
       const entry = {};
       if (Number.isFinite(f.pin)) entry.pinnedAt = f.pin;
       if (Number.isFinite(f.archived)) entry.archivedAt = f.archived;
@@ -201,13 +222,16 @@ export function snapshotSessions(p, ids) {
 export function action(p, a) {
   const now = a.now ?? Date.now();
   const row = a.row;
-  if (row && !/^[a-z0-9-]{1,128}$/i.test(row.id)) throw Error('无效会话');
+  if (row && !/^[a-z0-9~_-]{1,160}$/i.test(row.id)) throw Error('无效会话');
   const getS = id => ({ ...(p.sessions[id] || {}) });
   if (!p.projectOf) p.projectOf = {};
 
   switch (a.kind) {
     case 'list-mode':
       if (a.value === 'project' || a.value === 'recent') p.listMode = a.value;
+      break;
+    case 'set-scope':
+      if (a.scope === 'local' || a.scope === 'cloud') p.activeScope = a.scope;
       break;
     case 'fold': {
       const currentClosed = Object.hasOwn(p.fold, a.key) ? Boolean(p.fold[a.key]) : Boolean(a.defaultClosed);
@@ -561,15 +585,43 @@ export function locateSessionTarget(data, p, id, now = Date.now()) {
   };
 }
 
+export function computeScopes(data, p, presentedAll = null) {
+  const rows = presentedAll || (data.rows || []).map(r => present(r, p));
+  const hasCloudProject = (data.projects || []).some(pr => projectScope(pr) === 'cloud');
+  const statsOf = scopeId => {
+    let liveCount = 0;
+    let archivedCount = 0;
+    let hasBusy = false;
+    let hasUnread = false;
+    for (const r of rows) {
+      if (rowScope(r) !== scopeId) continue;
+      if (r.archived) archivedCount++;
+      else {
+        liveCount++;
+        if (busy(r)) hasBusy = true;
+        if (r.unread) hasUnread = true;
+      }
+    }
+    return { liveCount, archivedCount, hasBusy, hasUnread };
+  };
+  const localStats = statsOf('local');
+  const cloudStats = statsOf('cloud');
+  const scopes = [{ id: 'local', label: '本地', ...localStats }];
+  if (hasCloudProject || cloudStats.liveCount > 0 || cloudStats.archivedCount > 0) {
+    scopes.push({ id: 'cloud', label: '云端', ...cloudStats });
+  }
+  return scopes;
+}
+
 export function model(data, p, ui = {}, now = Date.now()) {
   const terms = parseSearchTerms(ui.query);
   const filter = ui.filter || '';
   const searching = terms.length > 0 || Boolean(filter);
   const openedSet = ui.openedProjects || new Set();
 
-  const projectMap = new Map();
+  const fullProjectMap = new Map();
   for (const pr of data.projects || []) {
-    projectMap.set(pr.id, {
+    fullProjectMap.set(pr.id, {
       id: pr.id,
       defaultName: pr.name,
       name: p.projectNames[pr.id] || pr.name,
@@ -578,11 +630,13 @@ export function model(data, p, ui = {}, now = Date.now()) {
       pinnedAt: p.projects[pr.id]?.pinnedAt || 0,
       isDefault: Boolean(pr.isDefault),
       kind: pr.kind || 'project',
+      scope: projectScope(pr),
     });
   }
   for (const r of data.rows) {
-    if (!projectMap.has(r.projectId)) {
-      projectMap.set(r.projectId, {
+    if (!fullProjectMap.has(r.projectId)) {
+      const ps = r.projectId === 'outside-of-project' ? 'shared' : rowScope(r);
+      fullProjectMap.set(r.projectId, {
         id: r.projectId,
         defaultName: r.project,
         name: p.projectNames[r.projectId] || r.project,
@@ -591,14 +645,37 @@ export function model(data, p, ui = {}, now = Date.now()) {
         pinnedAt: p.projects[r.projectId]?.pinnedAt || 0,
         isDefault: false,
         kind: 'project',
+        scope: ps,
       });
     }
   }
-  const validProjectIds = new Set(projectMap.keys());
-  const all = data.rows.map(r => present(r, p, validProjectIds));
+  const validProjectIds = new Set(fullProjectMap.keys());
+  const allUnscoped = data.rows.map(r => {
+    const pr = present(r, p, validProjectIds);
+    pr.scope = rowScope(r);
+    return pr;
+  });
+  const totalCount = allUnscoped.filter(r => !r.archived).length;
+  const scopes = computeScopes(data, p, allUnscoped);
+  const requestedScope = ui.scope || p.activeScope || 'local';
+  const activeScope = scopes.some(s => s.id === requestedScope) ? requestedScope : 'local';
+
+  const projectMap = new Map();
+  for (const [pid, pr] of fullProjectMap.entries()) {
+    if (pr.scope === activeScope || pr.scope === 'shared') projectMap.set(pid, pr);
+  }
+  const all = allUnscoped.filter(r => r.scope === activeScope);
+  for (const r of all) {
+    if (!projectMap.has(r.projectId) && fullProjectMap.has(r.projectId)) {
+      projectMap.set(r.projectId, fullProjectMap.get(r.projectId));
+    }
+  }
 
   const activeRow = all.find(r => r.id === data.active);
-  const currentProjectId = activeRow?.projectId || data.activeProjectId || data.defaultProjectId || null;
+  const currentProjectId =
+    activeRow?.projectId ||
+    (data.activeProjectId && projectMap.has(data.activeProjectId) ? data.activeProjectId : null) ||
+    (data.defaultProjectId && projectMap.has(data.defaultProjectId) ? data.defaultProjectId : null);
   for (const pr of projectMap.values()) pr.current = pr.id === currentProjectId;
 
   const matches = r => {
@@ -643,7 +720,7 @@ export function model(data, p, ui = {}, now = Date.now()) {
       }
       count += g.items.length;
     });
-    return { lines, projects: groups.map(g => g.project), hiddenProjects: [], archiveCount: archivedAll.length, count, orderKeys: [] };
+    return { lines, projects: groups.map(g => g.project), hiddenProjects: [], archiveCount: archivedAll.length, count, totalCount, scopes, activeScope, orderKeys: [] };
   }
 
   const lines = [];
@@ -713,7 +790,7 @@ export function model(data, p, ui = {}, now = Date.now()) {
       lines.push({ type: 'footer-open', key: 'footer-open' });
       if (archivedAll.length > 0) lines.push({ type: 'footer-archived', key: 'footer-archived', count: archivedAll.length });
     }
-    return { lines, projects: [...projectMap.values()], hiddenProjects: [], archiveCount: archivedAll.length, count: matchedCount, orderKeys: [] };
+    return { lines, projects: [...projectMap.values()], hiddenProjects: [], archiveCount: archivedAll.length, count: matchedCount, totalCount, scopes, activeScope, orderKeys: [] };
   }
 
   // 3. Project groups mode (strict Pi-Web visibility: live sessions / pinned / current / default / has folders / explicitly opened)
@@ -903,6 +980,9 @@ export function model(data, p, ui = {}, now = Date.now()) {
     hiddenProjects,
     archiveCount: archivedAll.length,
     count: matchedCount,
+    totalCount,
+    scopes,
+    activeScope,
     orderKeys: visibleProjects.map(pr => pr.id),
   };
 }

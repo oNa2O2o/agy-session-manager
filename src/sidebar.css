@@ -21,6 +21,16 @@ svg{width:14px;height:14px;flex:none;pointer-events:none}
 .armor-pill.armor-on:hover{color:var(--warn);background:#f3b85830}
 .toolbar{gap:2px;padding:2px 6px 4px;height:30px;flex:none;border-bottom:1px solid var(--line)}
 .toolbar-label{flex:1;padding-left:6px;font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.scope-tabs{display:flex;align-items:center;gap:4px;padding:5px 8px;border-bottom:1px solid var(--line);flex:none}
+.scope-tab{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex:1;min-width:0;height:24px;padding:0 8px;border-radius:6px;font-size:11px;font-weight:500;color:var(--muted);background:transparent;border:1px solid transparent;white-space:nowrap;transition:background .12s,color .12s,border-color .12s}
+.scope-tab:hover{color:var(--text);background:var(--hover)}
+.scope-tab.active{color:var(--text);background:var(--on);border-color:#8ab4f844;font-weight:600}
+:host([light]) .scope-tab.active{border-color:#2764c844}
+.scope-tab svg{width:12px;height:12px;flex:none;opacity:.85}
+.scope-tab .tab-count{font-size:10px;color:var(--dim);font-weight:500;font-variant-numeric:tabular-nums;padding:0 5px;border-radius:999px;background:var(--hover)}
+.scope-tab.active .tab-count{color:var(--accent);background:#8ab4f81a}
+.scope-tab .tab-dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--accent)}
+.scope-tab .tab-dot.busy{background:var(--warn)}
 .bar{margin:6px 8px 4px;color:var(--muted);background:var(--hover);border:1px solid var(--line);border-radius:7px;padding:0 4px 0 8px;gap:4px;flex:none}
 .bar input{flex:1;height:26px;color:var(--text);outline:0}
 .bar:focus-within{border-color:var(--accent)}

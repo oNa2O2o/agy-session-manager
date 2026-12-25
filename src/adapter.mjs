@@ -2,6 +2,11 @@
 export const DEFAULT_PROJECT_NAME = 'Antigravity工作目录';
 export const DEFAULT_PROJECT_ID_FALLBACK = '71149bef-02b8-4a86-adaa-8d81281dfcc4';
 
+export function parseMachineId(id) {
+  const m = /^rc~([^~]+)~/.exec(String(id || ''));
+  return m ? m[1] : null;
+}
+
 export function millis(ts) {
   const n =
     typeof ts === 'object' && ts
@@ -27,16 +32,20 @@ export function activity(o) {
   return o.status === 1 || o.status === 'CASCADE_RUN_STATUS_IDLE' ? 'idle' : 'unknown';
 }
 
-export function findDefaultProjectId(projects) {
-  const byName = projects.find(p => p.name === DEFAULT_PROJECT_NAME);
+export function findDefaultProjectId(projects, scope = 'local') {
+  const pool = scope
+    ? projects.filter(p => (scope === 'local' ? p.scope !== 'cloud' && p.id !== 'outside-of-project' : p.scope === scope))
+    : projects;
+  const list = pool.length ? pool : projects;
+  const byName = list.find(p => p.name === DEFAULT_PROJECT_NAME);
   if (byName) return byName.id;
-  const byUri = projects.find(p =>
+  const byUri = list.find(p =>
     (p.folderUris || []).some(u => decodeURIComponent(String(u)).includes(DEFAULT_PROJECT_NAME))
   );
   if (byUri) return byUri.id;
-  const byId = projects.find(p => p.id === DEFAULT_PROJECT_ID_FALLBACK);
+  const byId = list.find(p => p.id === DEFAULT_PROJECT_ID_FALLBACK || String(p.id).endsWith('~' + DEFAULT_PROJECT_ID_FALLBACK));
   if (byId) return byId.id;
-  return projects.find(p => p.id !== 'outside-of-project' && p.kind !== 'standalone')?.id || projects[0]?.id || null;
+  return list.find(p => p.id !== 'outside-of-project' && p.kind !== 'standalone')?.id || list[0]?.id || null;
 }
 
 export function catalog(summaries, groups, sidebarProjects, active, activeProjectId, visible, projectIdsByCascadeId = {}) {
@@ -48,12 +57,16 @@ export function catalog(summaries, groups, sidebarProjects, active, activeProjec
   if (sidebarProjects && typeof sidebarProjects === 'object') {
     for (const raw of Object.values(sidebarProjects)) {
       if (!raw || typeof raw !== 'object' || !raw.id) continue;
-      projectMap.set(String(raw.id), {
-        id: String(raw.id),
+      const pid = String(raw.id);
+      const machineId = parseMachineId(pid);
+      projectMap.set(pid, {
+        id: pid,
         name: String(raw.name || raw.id),
-        kind: raw.id === 'outside-of-project' ? 'outside' : 'project',
-        hideWhenEmpty: raw.id === 'outside-of-project' ? true : Boolean(raw.hideWhenEmpty),
+        kind: pid === 'outside-of-project' ? 'outside' : 'project',
+        hideWhenEmpty: pid === 'outside-of-project' ? true : Boolean(raw.hideWhenEmpty),
         folderUris: Array.isArray(raw.folderUris) ? raw.folderUris.map(String) : [],
+        machineId,
+        scope: pid === 'outside-of-project' ? 'shared' : machineId ? 'cloud' : 'local',
       });
     }
   }
@@ -62,23 +75,26 @@ export function catalog(summaries, groups, sidebarProjects, active, activeProjec
     const gid = String(g.id || g.label || 'outside-of-project');
     if (g.kind === 'standalone' && g.conversationIds.length === 0) continue;
     if (!projectMap.has(gid)) {
+      const machineId = parseMachineId(gid);
       projectMap.set(gid, {
         id: gid,
         name: String(g.label || '独立会话'),
         kind: String(g.kind || 'project'),
         hideWhenEmpty: gid === 'outside-of-project' || g.kind === 'standalone',
         folderUris: [],
+        machineId,
+        scope: gid === 'outside-of-project' ? 'shared' : machineId ? 'cloud' : 'local',
       });
     }
   }
 
   const projects = [...projectMap.values()];
-  const defaultProjectId = findDefaultProjectId(projects);
+  const defaultProjectId = findDefaultProjectId(projects, 'local');
   for (const pr of projects) pr.isDefault = pr.id === defaultProjectId;
 
   const pushRow = (id, projectId) => {
     if (used.has(id)) return;
-    if (!/^[a-z0-9-]{8,128}$/i.test(id) || !Object.hasOwn(summaries, id)) throw Error('项目与摘要不同步');
+    if (!/^[a-z0-9~_-]{8,160}$/i.test(id) || !Object.hasOwn(summaries, id)) throw Error('项目与摘要不同步');
     const o = summaries[id];
     const ann = o.annotations || {};
     if (ann.archived) return;
@@ -88,6 +104,9 @@ export function catalog(summaries, groups, sidebarProjects, active, activeProjec
     const read = millis(ann.lastUserViewTime);
     const pr = projectMap.get(projectId);
     const project = pr?.name || '独立会话';
+    const machineId = parseMachineId(id) || parseMachineId(projectId);
+    const isCloud = Boolean(o.cloud);
+    const scope = isCloud || machineId ? 'cloud' : 'local';
     used.add(id);
     rows.push({
       id,
@@ -98,6 +117,9 @@ export function catalog(summaries, groups, sidebarProjects, active, activeProjec
       updated,
       status: activity(o),
       unread: Boolean(read) && read < updated && active !== id,
+      cloud: isCloud,
+      machineId,
+      scope,
     });
   };
 

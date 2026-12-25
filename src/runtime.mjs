@@ -159,7 +159,7 @@ export function runtime(command, css) {
       const drafts = st.sidePanelV2?.draftCascadeIds || st.sidePanel?.draftCascadeIds;
       if (!drafts || typeof drafts !== 'object') return false;
       const errMsg = String(st.homeStartError?.error?.message || '');
-      const match = /Conversation with ID ([a-f0-9-]{8,}) already exists/i.exec(errMsg);
+      const match = /Conversation with ID ([a-z0-9~_-]{8,}) already exists/i.exec(errMsg);
       if (match) {
         const stuckId = match[1];
         for (const [key, cid] of Object.entries(drafts)) {

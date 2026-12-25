@@ -5,6 +5,8 @@ import {
   action,
   model,
   busy,
+  rowScope,
+  projectScope,
   projectFolders,
   folderOfSession,
   locateSessionTarget,
@@ -33,6 +35,8 @@ const paths = {
   close: 'M18 6L6 18M6 6l12 12',
   shield: 'M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z',
   at: 'M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0 M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94',
+  laptop: 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9H4V6z M2 18h20',
+  cloud: 'M7 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17.3 9a3.5 3.5 0 0 1 .7 6.93H7z',
 };
 
 function el(tag, cls, text) {
@@ -94,11 +98,12 @@ export function sidebar(root, css, opt) {
   let renaming = null; // { kind: 'folder'|'project'|'session', id, value, defaultName? }
   let picked = null; // { projectId, ids: Set<string>, anchorId }
   const openedProjects = new Set();
-  const ui = { query: '', filter: '', more: {}, archive: false, searchOpen: false, openedProjects };
+  const ui = { query: '', filter: '', more: {}, archive: false, searchOpen: false, openedProjects, scope: null };
 
   const style = el('style', '', css);
   const panel = el('section', 'asm');
   const toolbar = el('div', 'toolbar');
+  const scopeTabs = el('div', 'scope-tabs');
   const bar = el('div', 'bar');
   const selBar = el('div', 'sel-bar');
   const query = el('input');
@@ -107,10 +112,13 @@ export function sidebar(root, css, opt) {
   const scroller = el('div', 'scroll');
   const spacer = el('div', 'spacer');
 
+  scopeTabs.hidden = true;
+  scopeTabs.setAttribute('role', 'tablist');
+  scopeTabs.setAttribute('aria-label', '本地与云端分页');
   bar.hidden = true;
   selBar.hidden = true;
   root.append(style, panel);
-  panel.append(toolbar, bar, selBar, scroller);
+  panel.append(toolbar, scopeTabs, bar, selBar, scroller);
   scroller.append(spacer);
   bar.append(icon('search'), query, filter, closeSearchBtn);
 
@@ -335,7 +343,63 @@ export function sidebar(root, css, opt) {
     popupAt(anchorPoint, entries);
   }
 
+  function defaultProjectIdForCurrentScope() {
+    const scope = tree?.activeScope || 'local';
+    const list = (data.projects || []).filter(pr => {
+      const ps = projectScope(pr);
+      return ps === scope && pr.id !== 'outside-of-project' && pr.kind !== 'standalone';
+    });
+    if (list.length) {
+      const def = list.find(pr => pr.isDefault || pr.name === 'Antigravity工作目录');
+      return (def || list[0]).id;
+    }
+    return data.defaultProjectId;
+  }
+
   let controlsSig = '';
+  let tabsSig = '';
+  function renderScopeTabs() {
+    const scopes = tree.scopes || [];
+    if (scopes.length <= 1) {
+      scopeTabs.hidden = true;
+      tabsSig = '';
+      return;
+    }
+    scopeTabs.hidden = false;
+    const sig = [
+      tree.activeScope,
+      ...scopes.map(s => `${s.id}:${s.liveCount}:${s.hasBusy ? 1 : 0}:${s.hasUnread ? 1 : 0}`),
+    ].join('|');
+    if (tabsSig === sig) return;
+    tabsSig = sig;
+    scopeTabs.replaceChildren();
+    for (const sc of scopes) {
+      const isActive = sc.id === tree.activeScope;
+      const tab = el('button', 'scope-tab' + (isActive ? ' active' : ''));
+      tab.type = 'button';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-selected', String(isActive));
+      tab.title = `${sc.label}（${sc.liveCount} 条会话）`;
+      tab.append(
+        icon(sc.id === 'cloud' ? 'cloud' : 'laptop'),
+        el('span', 'tab-label', sc.label),
+        el('span', 'tab-count', String(sc.liveCount))
+      );
+      if (!isActive && (sc.hasBusy || sc.hasUnread)) {
+        tab.append(el('span', 'tab-dot' + (sc.hasBusy ? ' busy' : '')));
+      }
+      tab.onclick = () => {
+        if (sc.id === tree.activeScope) return;
+        clearPick();
+        cancelMenu();
+        ui.scope = sc.id;
+        scroller.scrollTop = 0;
+        apply({ kind: 'set-scope', scope: sc.id });
+      };
+      scopeTabs.append(tab);
+    }
+  }
+
   function renderChrome() {
     const sig = [ui.archive, tree.archiveCount, p.listMode, ui.searchOpen, armorState, armorBusy].join(':');
     if (controlsSig === sig) return;
@@ -376,7 +440,7 @@ export function sidebar(root, css, opt) {
         toolbar.append(armorBtn);
       }
       if (opt.newInProject) {
-        toolbar.append(btn('新建会话', () => opt.newInProject(data.defaultProjectId), 'ico', 'plus'));
+        toolbar.append(btn('新建会话', () => opt.newInProject(defaultProjectIdForCurrentScope()), 'ico', 'plus'));
       }
       toolbar.append(
         btn(
@@ -1305,6 +1369,14 @@ export function sidebar(root, css, opt) {
     ui.archive = false;
     controlsSig = '';
     refresh();
+    const targetRow = (data.rows || []).find(r => r.id === data.active);
+    if (targetRow) {
+      const targetScope = rowScope(targetRow);
+      if (tree.scopes?.length > 1 && tree.activeScope !== targetScope) {
+        ui.scope = targetScope;
+        await apply({ kind: 'set-scope', scope: targetScope });
+      }
+    }
     const loc = locateSessionTarget(data, p, data.active);
     if (!loc) {
       tip('当前会话尚未进入列表');
@@ -1332,6 +1404,7 @@ export function sidebar(root, css, opt) {
     }
     spacer.style.height = height + 'px';
     renderChrome();
+    renderScopeTabs();
     updateSelBar();
     draw(true);
     if (!renaming && !ui.archive && !ui.query && !ui.filter && p.listMode === 'project') {
@@ -1413,7 +1486,7 @@ export function sidebar(root, css, opt) {
     },
     stats() {
       return {
-        count: tree.count,
+        count: tree.totalCount ?? tree.count,
         groups: tree.projects.length,
         rendered: spacer.querySelectorAll('.line').length,
       };
