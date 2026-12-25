@@ -7,6 +7,7 @@ import {
   busy,
   projectFolders,
   folderOfSession,
+  locateSessionTarget,
   snapshotSessions,
   SEVEN_DAYS_MS,
 } from './model.mjs';
@@ -31,6 +32,7 @@ const paths = {
   dot: 'M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0',
   close: 'M18 6L6 18M6 6l12 12',
   shield: 'M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z',
+  at: 'M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0 M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94',
 };
 
 function el(tag, cls, text) {
@@ -225,6 +227,12 @@ export function sidebar(root, css, opt) {
     ui.query = query.value;
     scroller.scrollTop = 0;
     refresh();
+  };
+  query.onkeydown = ev => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeSearch();
+    }
   };
   filter.onchange = () => {
     ui.filter = filter.value;
@@ -614,11 +622,13 @@ export function sidebar(root, css, opt) {
   function openSessionMenu(e, row) {
     if (picked && picked.ids.size > 1 && picked.ids.has(row.id) && picked.projectId === row.projectId) {
       const ids = [...picked.ids];
-      popupFromEvent(e, [
-        ...sessionFolderEntries(row, ids).slice(1),
-        { sep: true },
-        { label: '取消多选', icon: 'back', onClick: clearPick },
-      ]);
+      const rows = ids.map(id => data.rows.find(r => r.id === id)).filter(Boolean);
+      const multiEntries = [...sessionFolderEntries(row, ids).slice(1)];
+      if (opt.mentionInChat && rows.length) {
+        multiEntries.push({ sep: true }, { label: `引用所选 ${rows.length} 个会话到当前对话`, icon: 'at', onClick: () => { opt.mentionInChat(rows); clearPick(); } });
+      }
+      multiEntries.push({ sep: true }, { label: '取消多选', icon: 'back', onClick: clearPick });
+      popupFromEvent(e, multiEntries);
       return;
     }
     const entries = [
@@ -632,6 +642,13 @@ export function sidebar(root, css, opt) {
         },
       },
     ];
+    if (opt.mentionInChat) {
+      entries.push({
+        label: '引用到当前对话',
+        icon: 'at',
+        onClick: () => opt.mentionInChat([row]),
+      });
+    }
     if (!row.archived) {
       entries.push({
         label: row.unread ? '标为已读' : '标为未读',
@@ -871,17 +888,31 @@ export function sidebar(root, css, opt) {
     n.append(b, acts);
     n.oncontextmenu = ev => openSessionMenu(ev, row);
 
-    if (context === 'group' && !ui.archive && p.listMode === 'project') {
-      n.draggable = true;
-      n.ondragstart = ev => {
-        const ids = picked && picked.projectId === project.id && picked.ids.has(row.id) ? [...picked.ids] : [row.id];
-        drag = { kind: 'sessions', ids, projectId: project.id };
-        ev.dataTransfer.effectAllowed = 'move';
-        ev.dataTransfer.setData('text/plain', ids.join(','));
-      };
+    const canReorder = context === 'group' && !ui.archive && p.listMode === 'project';
+    n.draggable = true;
+    n.ondragstart = ev => {
+      const useMulti = canReorder && picked && picked.projectId === project.id && picked.ids.has(row.id) && picked.ids.size > 1;
+      const dragIds = useMulti ? [...picked.ids] : [row.id];
+      const dragRows = useMulti
+        ? dragIds.map(id => {
+            const match = tree.lines.find(l => l.type === 'session' && l.row.id === id)?.row || data.rows.find(r => r.id === id);
+            return match ? { id: match.id, title: match.title } : { id, title: id };
+          })
+        : [{ id: row.id, title: row.title }];
+      drag = { kind: 'sessions', ids: dragIds, rows: dragRows, projectId: project?.id || row.projectId, canReorder };
+      ev.dataTransfer.effectAllowed = canReorder ? 'copyMove' : 'copy';
+      ev.dataTransfer.setData('application/x-asm-session', JSON.stringify(dragRows));
+      ev.dataTransfer.setData('text/plain', dragRows.map(r => `[${r.title}](conversation://${r.id})`).join(' '));
+      opt.onSessionDragStart?.(dragRows);
+    };
+    n.ondragend = () => {
+      drag = null;
+      opt.onSessionDragEnd?.();
+    };
+    if (canReorder) {
       n.ondragover = ev => {
         if (!drag) return;
-        if (drag.kind === 'sessions' && drag.ids.includes(row.id)) return;
+        if (drag.kind === 'sessions' && (!drag.canReorder || drag.ids.includes(row.id))) return;
         if (drag.kind === 'folder' && (drag.projectId !== project.id || folderId)) return;
         if (drag.kind === 'project') return;
         ev.preventDefault();
@@ -892,11 +923,9 @@ export function sidebar(root, css, opt) {
       n.ondragleave = ev => {
         if (!n.contains(ev.relatedTarget)) clearDropClasses(n);
       };
-      n.ondragend = () => {
-        drag = null;
-      };
       n.ondrop = ev => {
         if (!drag || drag.kind === 'project') return;
+        if (drag.kind === 'sessions' && !drag.canReorder) return;
         ev.preventDefault();
         const after = n.classList.contains('drop-after');
         clearDropClasses(n);
@@ -909,6 +938,7 @@ export function sidebar(root, css, opt) {
           if (ranks) apply({ kind: 'move-folder', folderId: drag.folderId, rank: ranks[0] });
         }
         drag = null;
+        opt.onSessionDragEnd?.();
       };
     }
     return n;
@@ -933,6 +963,7 @@ export function sidebar(root, css, opt) {
         tip('清除筛选后可折叠');
         return;
       }
+      if (expanded) delete ui.more['folder:' + folder.id];
       apply({ kind: 'fold', key: 'folder:' + folder.id, defaultClosed: true });
     };
     // Exact Pi-Web look: chevron + folder name + dim count right next to name (no folder icon!)
@@ -961,6 +992,7 @@ export function sidebar(root, css, opt) {
     };
     n.ondragover = ev => {
       if (!drag || drag.kind === 'project') return;
+      if (drag.kind === 'sessions' && !drag.canReorder) return;
       if (drag.kind === 'folder' && (drag.folderId === folder.id || drag.projectId !== project.id)) return;
       ev.preventDefault();
       if (drag.kind === 'sessions') {
@@ -980,6 +1012,7 @@ export function sidebar(root, css, opt) {
     };
     n.ondrop = ev => {
       if (!drag || drag.kind === 'project') return;
+      if (drag.kind === 'sessions' && !drag.canReorder) return;
       ev.preventDefault();
       const after = n.classList.contains('drop-after');
       clearDropClasses(n);
@@ -991,6 +1024,7 @@ export function sidebar(root, css, opt) {
         if (ranks) apply({ kind: 'move-folder', folderId: drag.folderId, rank: ranks[0] });
       }
       drag = null;
+      opt.onSessionDragEnd?.();
     };
     return n;
   }
@@ -1019,6 +1053,7 @@ export function sidebar(root, css, opt) {
         return;
       }
       delete ui.more['group:' + project.id];
+      for (const f of projectFolders(p, project.id, true)) delete ui.more['folder:' + f.id];
       if (ev.altKey) {
         apply({ kind: 'set-all-groups', projectIds: tree.projects.map(pr => pr.id), closed: expanded });
       } else {
@@ -1057,7 +1092,7 @@ export function sidebar(root, css, opt) {
         const after = ev.clientY > n.getBoundingClientRect().top + 14;
         n.classList.toggle('drop-before', !after);
         n.classList.toggle('drop-after', after);
-      } else if (drag.kind === 'sessions') {
+      } else if (drag.kind === 'sessions' && drag.canReorder) {
         ev.preventDefault();
         clearDropClasses(n);
         n.classList.add('drop-into');
@@ -1071,6 +1106,7 @@ export function sidebar(root, css, opt) {
     };
     n.ondrop = ev => {
       if (!drag) return;
+      if (drag.kind === 'sessions' && !drag.canReorder) return;
       ev.preventDefault();
       const after = n.classList.contains('drop-after');
       clearDropClasses(n);
@@ -1081,6 +1117,7 @@ export function sidebar(root, css, opt) {
         clearPick();
       }
       drag = null;
+      opt.onSessionDragEnd?.();
     };
     return n;
   }
@@ -1158,7 +1195,7 @@ export function sidebar(root, css, opt) {
         return n;
       }
       case 'more': {
-        const n = el('div', 'more');
+        const n = el('div', 'more' + (l.inFolder ? ' in-folder' : ''));
         if (l.amount > 0) {
           n.append(
             btn(`显示更多 · ${l.amount}`, () => {
@@ -1247,7 +1284,16 @@ export function sidebar(root, css, opt) {
   function reveal() {
     if (!data.active) return;
     const item = tree.lines.find(l => l.type === 'session' && l.row.id === data.active);
-    if (item) revealKey(item.key);
+    if (item) {
+      revealKey(item.key);
+      return;
+    }
+    if (ui.query || ui.filter || ui.archive) return;
+    const loc = locateSessionTarget(data, p, data.active);
+    if (!loc || loc.archived || !loc.unfoldKeys.length) return;
+    Promise.all(loc.unfoldKeys.map(k => apply({ kind: 'set-fold', key: k, closed: false }))).then(() => {
+      if (!disposed) revealKey(loc.rowKey);
+    });
   }
 
   async function locate() {
@@ -1259,18 +1305,20 @@ export function sidebar(root, css, opt) {
     ui.archive = false;
     controlsSig = '';
     refresh();
-    const row = data.rows.find(r => r.id === data.active);
-    if (!row) {
+    const loc = locateSessionTarget(data, p, data.active);
+    if (!loc) {
       tip('当前会话尚未进入列表');
       return;
     }
-    if (p.listMode === 'project') {
-      const fid = folderOfSession(p, row.id);
-      const pid = (fid && p.folders[fid]?.projectId) || p.projectOf?.[row.id] || row.projectId;
-      await apply({ kind: 'set-fold', key: 'group:' + pid, closed: false });
-      if (fid) await apply({ kind: 'set-fold', key: 'folder:' + fid, closed: false });
+    if (loc.archived) {
+      archiveMode(true, loc.projectId);
+      revealKey(loc.rowKey);
+      return;
     }
-    reveal();
+    for (const k of loc.unfoldKeys) {
+      await apply({ kind: 'set-fold', key: k, closed: false });
+    }
+    revealKey(loc.rowKey);
   }
 
   let recording = '';
@@ -1332,6 +1380,9 @@ export function sidebar(root, css, opt) {
   return {
     dispose,
     reveal,
+    notify(msg) {
+      if (!disposed && msg) tip(msg);
+    },
     setArmorState(enabled) {
       const next = typeof enabled === 'boolean' ? enabled : null;
       if (armorState === next) return;

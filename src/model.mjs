@@ -1,7 +1,12 @@
 export const statusNames = { waiting: '等待输入', running: '运行中', error: '异常', unread: '未读', unknown: '状态未知', idle: '空闲' };
 export const busy = row => row.status === 'waiting' || row.status === 'running';
 export const GROUP_LIMIT = 6;
-export const FOLDER_LIMIT = 6;
+/** Default max folders shown per project before "show more" folds older ones (matches Pi-Web). */
+export const FOLDER_LIMIT = 3;
+/** Default max sessions shown inside an expanded folder before "show more" folds older ones (matches Pi-Web). */
+export const FOLDER_SESSION_LIMIT = 2;
+/** Legacy integer folder ranks (0, 1, 2...) were small indices, not epoch ms timestamps. */
+export const FOLDER_TIMESTAMP_RANK_MIN = 1e11;
 export const PINNED_LIMIT = 8;
 export const SHOW_MORE_STEP = 20;
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -85,6 +90,38 @@ export function folderOfSession(p, id) {
   return fid && p.folders && Object.hasOwn(p.folders, fid) ? fid : undefined;
 }
 
+export function parseSearchTerms(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return [];
+  const terms = [];
+  let i = 0;
+  const n = text.length;
+  const isSpace = ch => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\u3000';
+  while (i < n) {
+    while (i < n && isSpace(text[i])) i++;
+    if (i >= n) break;
+    if (text[i] === '"') {
+      const start = i + 1;
+      const close = text.indexOf('"', start);
+      if (close === -1) {
+        const rest = text.slice(start).trim();
+        if (rest) terms.push(rest.toLowerCase());
+        break;
+      }
+      const phrase = text.slice(start, close).trim();
+      if (phrase) terms.push(phrase.toLowerCase());
+      i = close + 1;
+    } else {
+      const start = i;
+      while (i < n && !isSpace(text[i])) i++;
+      const word = text.slice(start, i);
+      if (word) terms.push(word.toLowerCase());
+    }
+  }
+  if (!terms.length && text) return [text.toLowerCase()];
+  return terms;
+}
+
 export function projectFolders(p, projectId, includeArchived = false) {
   const list = [];
   for (const [id, f] of Object.entries(p.folders || {})) {
@@ -92,7 +129,11 @@ export function projectFolders(p, projectId, includeArchived = false) {
     if (!includeArchived && f.archivedAt !== undefined) continue;
     list.push({ id, ...f });
   }
-  return list.sort((a, b) => (b.rank ?? b.createdAt ?? 0) - (a.rank ?? a.createdAt ?? 0) || b.createdAt - a.createdAt);
+  const effectiveKey = f =>
+    typeof f.rank === 'number' && Number.isFinite(f.rank) && (f.rankedAt !== undefined || f.rank >= FOLDER_TIMESTAMP_RANK_MIN)
+      ? f.rank
+      : f.createdAt || 0;
+  return list.sort((a, b) => effectiveKey(b) - effectiveKey(a) || (b.createdAt || 0) - (a.createdAt || 0) || a.id.localeCompare(b.id));
 }
 
 export function sessionSortKey(p, row) {
@@ -101,18 +142,20 @@ export function sessionSortKey(p, row) {
 }
 
 export function folderSortKey(p, folder, members) {
-  let latest = 0;
+  let latest = -Infinity;
+  let base = Number.isFinite(folder.createdAt) ? folder.createdAt : 0;
   for (const m of members) {
     const t = m.updated || m.created || 0;
     if (t > latest) latest = t;
-  }
-  let base = Number.isFinite(folder.createdAt) ? folder.createdAt : 0;
-  for (const m of members) {
     const k = sessionSortKey(p, m);
     if (k > base) base = k;
   }
-  if (typeof folder.rank === 'number' && Number.isFinite(folder.rank)) {
-    const rankedAt = typeof folder.rankedAt === 'number' ? folder.rankedAt : 0;
+  const hasTimestampRank =
+    typeof folder.rank === 'number' &&
+    Number.isFinite(folder.rank) &&
+    (folder.rankedAt !== undefined || folder.rank >= FOLDER_TIMESTAMP_RANK_MIN);
+  if (hasTimestampRank) {
+    const rankedAt = typeof folder.rankedAt === 'number' && Number.isFinite(folder.rankedAt) ? folder.rankedAt : 0;
     if (latest > rankedAt && latest > folder.rank) return latest;
     return folder.rank;
   }
@@ -462,8 +505,64 @@ function summarize(items) {
   return { waiting, running, unread };
 }
 
+/** Keep selected (0) and busy (1) items inside the page budget, not as extra rows (matches Pi-Web). */
+function folderPage(items, baseLimit, shown, priority) {
+  const limit = baseLimit + shown;
+  if (items.length <= limit) return new Set(items);
+  const buckets = [[], [], []];
+  for (const item of items) buckets[priority(item)].push(item);
+  return new Set(buckets.flat().slice(0, limit));
+}
+
+export function locateSessionTarget(data, p, id, now = Date.now()) {
+  if (!id || !data?.rows) return null;
+  const raw = data.rows.find(r => r.id === id);
+  if (!raw) return null;
+  const validProjectIds = new Set((data.projects || []).map(pr => pr.id));
+  for (const r of data.rows) validProjectIds.add(r.projectId);
+  const row = present(raw, p, validProjectIds);
+  if (row.archived) {
+    return {
+      archived: true,
+      projectId: row.projectId,
+      rowKey: 'session:archive:' + row.id,
+      unfoldKeys: p.fold['archive:' + row.projectId] ? ['archive:' + row.projectId] : [],
+    };
+  }
+  if (row.pinned) {
+    return {
+      archived: false,
+      projectId: row.projectId,
+      rowKey: 'session:pinned:' + row.id,
+      unfoldKeys: p.fold.pinned ? ['pinned'] : [],
+    };
+  }
+  if (p.listMode === 'recent') {
+    const bucket = dateBucket(row, now);
+    const rk = 'recent:' + bucket;
+    return {
+      archived: false,
+      projectId: row.projectId,
+      rowKey: 'session:recent:' + row.id,
+      unfoldKeys: p.fold[rk] ? [rk] : [],
+    };
+  }
+  const unfoldKeys = [];
+  const gk = 'group:' + row.projectId;
+  if (p.fold[gk]) unfoldKeys.push(gk);
+  const fid = row.folderId;
+  if (fid && !isFolderExpanded(p, fid)) unfoldKeys.push('folder:' + fid);
+  return {
+    archived: false,
+    projectId: row.projectId,
+    folderId: fid || null,
+    rowKey: 'session:group:' + row.id,
+    unfoldKeys,
+  };
+}
+
 export function model(data, p, ui = {}, now = Date.now()) {
-  const terms = (ui.query || '').toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const terms = parseSearchTerms(ui.query);
   const filter = ui.filter || '';
   const searching = terms.length > 0 || Boolean(filter);
   const openedSet = ui.openedProjects || new Set();
@@ -714,29 +813,21 @@ export function model(data, p, ui = {}, now = Date.now()) {
     entries.sort((a, b) => b.sortKey - a.sortKey || a.i - b.i);
 
     const shownMore = ui.more?.[gk] ?? 0;
-    let sessSeen = 0, folderSeen = 0, overflow = 0, revealed = 0;
-    const visibleEntries = [];
-    for (const e of entries) {
-      const inBase = searching
-        ? true
-        : e.kind === 'session'
-          ? sessSeen++ < GROUP_LIMIT
-          : folderSeen++ < FOLDER_LIMIT;
-      const flagged =
-        !inBase &&
-        (e.kind === 'session'
-          ? e.row.id === data.active || busy(e.row) || e.row.unread
-          : e.members.some(m => m.id === data.active || busy(m) || m.unread));
-      if (inBase || flagged) {
-        visibleEntries.push(e);
-      } else {
-        if (overflow < shownMore) {
-          visibleEntries.push(e);
-          revealed++;
-        }
-        overflow++;
-      }
-    }
+    const priority = row => (row.id === data.active ? 0 : busy(row) ? 1 : 2);
+    const folderEntries = entries.filter(e => e.kind === 'folder');
+    const visibleFolders = searching
+      ? new Set(folderEntries)
+      : folderPage(folderEntries, FOLDER_LIMIT, shownMore, e =>
+          e.members.reduce((best, m) => Math.min(best, priority(m)), 2)
+        );
+    let outside = 0;
+    let overflow = 0;
+    const visibleEntries = entries.filter(e => {
+      if (e.kind === 'folder') return visibleFolders.has(e);
+      if (searching || outside++ < GROUP_LIMIT) return true;
+      return e.row.id === data.active || busy(e.row) || e.row.unread || overflow++ < shownMore;
+    });
+    const revealed = Math.min(overflow, shownMore) + Math.max(0, visibleFolders.size - FOLDER_LIMIT);
 
     for (const e of visibleEntries) {
       if (e.kind === 'session') {
@@ -755,7 +846,12 @@ export function model(data, p, ui = {}, now = Date.now()) {
           sortKey: e.sortKey,
         });
         if (fExpanded) {
+          const extra = ui.more?.[fk] ?? 0;
+          const memberPage = searching
+            ? new Set(e.members)
+            : folderPage(e.members, FOLDER_SESSION_LIMIT, extra, priority);
           for (const row of e.members) {
+            if (!memberPage.has(row)) continue;
             lines.push({
               type: 'session',
               key: 'session:group:' + row.id,
@@ -766,18 +862,31 @@ export function model(data, p, ui = {}, now = Date.now()) {
               sortKey: sessionSortKey(p, row),
             });
           }
+          const fHidden = e.members.length - memberPage.size;
+          const fRevealed = Math.max(0, memberPage.size - FOLDER_SESSION_LIMIT);
+          if (!searching && (fHidden > 0 || fRevealed > 0)) {
+            lines.push({
+              type: 'more',
+              key: 'more:' + fk,
+              moreKey: fk,
+              inFolder: true,
+              amount: fHidden,
+              next: extra + SHOW_MORE_STEP,
+              less: fRevealed > 0,
+            });
+          }
         }
       }
     }
-    const hiddenCount = overflow - revealed;
-    if (hiddenCount > 0 || shownMore > 0) {
+    const hiddenCount = entries.length - visibleEntries.length;
+    if (!searching && (hiddenCount > 0 || revealed > 0)) {
       lines.push({
         type: 'more',
         key: 'more:' + gk,
         moreKey: gk,
         amount: hiddenCount,
-        next: Math.min(overflow, shownMore + SHOW_MORE_STEP),
-        less: shownMore > 0,
+        next: shownMore + SHOW_MORE_STEP,
+        less: revealed > 0,
       });
     }
   });

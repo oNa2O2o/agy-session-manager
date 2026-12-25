@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { initial, model, action, dateBucket, decode, present, snapshotSessions } from '../src/model.mjs';
+import {
+  initial,
+  model,
+  action,
+  dateBucket,
+  decode,
+  present,
+  snapshotSessions,
+  FOLDER_LIMIT,
+  FOLDER_SESSION_LIMIT,
+  folderSortKey,
+  parseSearchTerms,
+  locateSessionTarget,
+} from '../src/model.mjs';
 import { catalog, millis, activity, findDefaultProjectId } from '../src/adapter.mjs';
 
 const now = new Date(2026, 11, 23, 11, 30).getTime();
@@ -174,4 +187,83 @@ test('适配器识别默认工作目录、支持新建草稿页（active=null）
   assert.equal(findDefaultProjectId(draft.projects), DEF_ID);
   assert.equal(millis({ seconds: 123n, nanos: 45000000 }), 123045);
   assert.equal(activity({ status: 2, waitingSteps: [{}] }), 'waiting');
+});
+
+test('Pi-Web 对齐：虚拟文件夹默认显示前 3 个（含活跃占位），文件夹内部默认显示前 2 条且支持加载更多与收起', () => {
+  assert.equal(FOLDER_LIMIT, 3);
+  assert.equal(FOLDER_SESSION_LIMIT, 2);
+  const d = make(10), p = initial();
+  // Create 5 folders with distinct activity timestamps
+  action(p, { kind: 'create-folder', id: 'f1', projectId: DEF_ID, name: 'F1', ids: ['item-0001'], now: now - 10000 });
+  action(p, { kind: 'create-folder', id: 'f2', projectId: DEF_ID, name: 'F2', ids: ['item-0002'], now: now - 20000 });
+  action(p, { kind: 'create-folder', id: 'f3', projectId: DEF_ID, name: 'F3', ids: ['item-0003'], now: now - 30000 });
+  action(p, { kind: 'create-folder', id: 'f4', projectId: DEF_ID, name: 'F4', ids: ['item-0004'], now: now - 40000 });
+  action(p, { kind: 'create-folder', id: 'f5', projectId: DEF_ID, name: 'F5', ids: ['item-0005', 'item-0006', 'item-0007', 'item-0008'], now: now - 50000 });
+  for (const fid of ['f1', 'f2', 'f3', 'f4', 'f5']) delete p.fold['folder:' + fid];
+
+  // Top 3 folders visible, default collapsed; item-0000 (newest ungrouped) sits above f1
+  const m = model(d, p);
+  const folderLines = m.lines.filter(l => l.type === 'folder');
+  assert.deepEqual(folderLines.map(l => l.folder.id), ['f1', 'f2', 'f3']);
+  assert.ok(folderLines.every(l => l.expanded === false), '默认折叠文件夹');
+  const idxS0 = m.lines.findIndex(l => l.type === 'session' && l.row.id === 'item-0000');
+  const idxF1 = m.lines.findIndex(l => l.type === 'folder' && l.folder.id === 'f1');
+  assert.ok(idxS0 >= 0 && idxF1 > idxS0);
+  const groupMore = m.lines.find(l => l.type === 'more' && l.moreKey === 'group:' + DEF_ID);
+  assert.equal(groupMore.amount, 2);
+
+  // Busy folder (f5) takes one of the 3 folder slots (not adding a 4th slot!)
+  d.rows[8].status = 'running';
+  const mBusy = model(d, p);
+  assert.deepEqual(mBusy.lines.filter(l => l.type === 'folder').map(l => l.folder.id), ['f1', 'f2', 'f5']);
+
+  // Expand f5 -> only top 2 sessions shown (item-0005 newest + item-0008 running), with indented inner "show more"
+  p.fold['folder:f5'] = false;
+  const mInner = model(d, p);
+  assert.deepEqual(
+    sessionLines(mInner).filter(l => l.folderId === 'f5').map(l => l.row.id),
+    ['item-0005', 'item-0008']
+  );
+  const innerMore = mInner.lines.find(l => l.type === 'more' && l.moreKey === 'folder:f5');
+  assert.ok(innerMore && innerMore.inFolder && innerMore.amount === 2 && !innerMore.less);
+
+  // Clicking inner "show more" reveals all 4 sessions and shows "less"
+  const mInnerExpanded = model(d, p, { more: { 'folder:f5': innerMore.next } });
+  assert.equal(sessionLines(mInnerExpanded).filter(l => l.folderId === 'f5').length, 4);
+  const innerMoreAfter = mInnerExpanded.lines.find(l => l.type === 'more' && l.moreKey === 'folder:f5');
+  assert.ok(innerMoreAfter && innerMoreAfter.amount === 0 && innerMoreAfter.less);
+
+  // Unread does NOT inflate the 3-folder or 2-session budget
+  d.rows[8].status = 'idle';
+  d.rows.forEach(r => { r.unread = true; });
+  const mUnread = model(d, p, { more: { ['group:' + DEF_ID]: 20 } });
+  assert.equal(mUnread.lines.filter(l => l.type === 'folder').length, 5);
+  assert.equal(sessionLines(mUnread).filter(l => l.folderId === 'f5').length, 2);
+});
+
+test('Pi-Web 对齐：忽略旧小整数 folder rank，新活动自动抬升手动排序的文件夹', () => {
+  const p = initial();
+  const oldSmallRankFolder = { id: 'f-old', projectId: DEF_ID, name: '旧', createdAt: now - 50000, rank: 1 };
+  const member = { id: 'item-0001', updated: now - 1000, created: now - 1000 };
+  assert.equal(folderSortKey(p, oldSmallRankFolder, [member]), now - 1000);
+
+  const manualFolder = { id: 'f-man', projectId: DEF_ID, name: '手动', createdAt: now - 50000, rank: now - 20000, rankedAt: now - 15000 };
+  const olderMember = { id: 'item-0002', updated: now - 18000, created: now - 18000 };
+  assert.equal(folderSortKey(p, manualFolder, [olderMember]), now - 20000);
+  const newerMember = { id: 'item-0003', updated: now - 5000, created: now - 5000 };
+  assert.equal(folderSortKey(p, manualFolder, [newerMember]), now - 5000);
+});
+
+test('Pi-Web 对齐：多词与双引号精确短语搜索（含全角空格）及折叠文件夹自动定位', () => {
+  assert.deepEqual(parseSearchTerms('  "奇点 包装"　修复 '), ['奇点 包装', '修复']);
+  assert.deepEqual(parseSearchTerms('""'), ['""']);
+  const d = make(3), p = initial();
+  d.rows[1].title = '奇点 包装 自动化修复';
+  action(p, { kind: 'create-folder', id: 'f-loc', projectId: DEF_ID, name: '折叠组', ids: ['item-0001'], now });
+  delete p.fold['folder:f-loc'];
+  const loc = locateSessionTarget(d, p, 'item-0001', now);
+  assert.equal(loc.rowKey, 'session:group:item-0001');
+  assert.deepEqual(loc.unfoldKeys, ['folder:f-loc']);
+  const searchRes = model(d, p, { query: '"奇点 包装" 修复' });
+  assert.deepEqual(sessionLines(searchRes).map(l => l.row.id), ['item-0001']);
 });

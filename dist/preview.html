@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-GhldTQTncUXeXq1Wr1MRB+xRqxmMYbn3fJvQ2FEpixc='; base-uri 'none'; form-action 'none'"><title>ASM · 会话侧栏交互预览</title>
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-+TUSDJvQBFr1aRlecPMlCdiDIHCgrR5AWjiTmPMoj5A='; base-uri 'none'; form-action 'none'"><title>ASM · 会话侧栏交互预览</title>
 <style>
 *{box-sizing:border-box}body{--bg:#101114;--paper:#18191d;--fg:#e8ebf1;--muted:#959dab;--line:#ffffff13;--mint:#62d4ad;--accent:#94b6ff;margin:0;background:var(--bg);color:var(--fg);font:14px/1.65 'Segoe UI','Microsoft YaHei UI',sans-serif}body.light{--bg:#f4f6f9;--paper:white;--fg:#1b2233;--muted:#58677d;--line:#1018211c;--mint:#008867;--accent:#215ec4}button{cursor:pointer;color:inherit;border:1px solid var(--line);border-radius:8px;background:transparent;padding:6px 12px;font:inherit;font-size:12px}button:hover{border-color:var(--accent)}nav,.tools,.brand,footer,.top{display:flex;align-items:center;gap:10px}.brand{font-weight:650;letter-spacing:.5px}.brand svg{width:24px;stroke:var(--mint)}nav{justify-content:space-between;padding:0 3%;height:60px;border-bottom:1px solid var(--line)}.note,small,footer,.top{color:var(--muted);font-size:12px}.note{border:1px solid var(--line);padding:2px 7px;border-radius:7px;font-weight:400}main{width:min(1110px,96vw);margin:3vh auto 0;display:grid;grid-template-columns:clamp(265px,28vw,330px) 1fr;background:var(--paper);border:1px solid var(--line);border-radius:16px;overflow:hidden;height:calc(92dvh - 84px);min-height:490px}aside{position:relative;border-right:1px solid var(--line);min-width:0}article{display:flex;flex-direction:column;min-width:0;overflow:auto}.top{padding:17px 22px;border-bottom:1px solid var(--line)}#state{margin-left:auto;color:var(--mint)}.story{margin:auto 0;padding:24px clamp(20px,5vw,72px)}h1{font-size:clamp(22px,2.2vw,32px);line-height:1.35;margin:12px 0 18px;overflow-wrap:anywhere;letter-spacing:-.5px}.label{font-size:11px;color:var(--accent);letter-spacing:1.3px;font-weight:600}.story p{max-width:480px;color:var(--muted);margin:0 0 22px}.examples{display:grid;gap:14px;padding:20px 0;border-top:1px solid var(--line);margin-top:22px}.examples div{display:flex;align-items:center;gap:12px}.examples b{color:var(--muted);font:12px ui-monospace,monospace;letter-spacing:1px}footer{justify-content:center;padding:10px}#again{position:absolute;inset:40% 15% auto}#again[hidden]{display:none}
 @media(max-width:670px){.note,article,footer{display:none}main{grid-template-columns:1fr;height:calc(100dvh - 74px);margin:6px auto}nav{height:52px}.tools{gap:4px}.tools button{padding:5px 7px}}
@@ -7,7 +7,12 @@
 const statusNames = { waiting: '等待输入', running: '运行中', error: '异常', unread: '未读', unknown: '状态未知', idle: '空闲' };
 const busy = row => row.status === 'waiting' || row.status === 'running';
 const GROUP_LIMIT = 6;
-const FOLDER_LIMIT = 6;
+/** Default max folders shown per project before "show more" folds older ones (matches Pi-Web). */
+const FOLDER_LIMIT = 3;
+/** Default max sessions shown inside an expanded folder before "show more" folds older ones (matches Pi-Web). */
+const FOLDER_SESSION_LIMIT = 2;
+/** Legacy integer folder ranks (0, 1, 2...) were small indices, not epoch ms timestamps. */
+const FOLDER_TIMESTAMP_RANK_MIN = 1e11;
 const PINNED_LIMIT = 8;
 const SHOW_MORE_STEP = 20;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -91,6 +96,38 @@ function folderOfSession(p, id) {
   return fid && p.folders && Object.hasOwn(p.folders, fid) ? fid : undefined;
 }
 
+function parseSearchTerms(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return [];
+  const terms = [];
+  let i = 0;
+  const n = text.length;
+  const isSpace = ch => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\u3000';
+  while (i < n) {
+    while (i < n && isSpace(text[i])) i++;
+    if (i >= n) break;
+    if (text[i] === '"') {
+      const start = i + 1;
+      const close = text.indexOf('"', start);
+      if (close === -1) {
+        const rest = text.slice(start).trim();
+        if (rest) terms.push(rest.toLowerCase());
+        break;
+      }
+      const phrase = text.slice(start, close).trim();
+      if (phrase) terms.push(phrase.toLowerCase());
+      i = close + 1;
+    } else {
+      const start = i;
+      while (i < n && !isSpace(text[i])) i++;
+      const word = text.slice(start, i);
+      if (word) terms.push(word.toLowerCase());
+    }
+  }
+  if (!terms.length && text) return [text.toLowerCase()];
+  return terms;
+}
+
 function projectFolders(p, projectId, includeArchived = false) {
   const list = [];
   for (const [id, f] of Object.entries(p.folders || {})) {
@@ -98,7 +135,11 @@ function projectFolders(p, projectId, includeArchived = false) {
     if (!includeArchived && f.archivedAt !== undefined) continue;
     list.push({ id, ...f });
   }
-  return list.sort((a, b) => (b.rank ?? b.createdAt ?? 0) - (a.rank ?? a.createdAt ?? 0) || b.createdAt - a.createdAt);
+  const effectiveKey = f =>
+    typeof f.rank === 'number' && Number.isFinite(f.rank) && (f.rankedAt !== undefined || f.rank >= FOLDER_TIMESTAMP_RANK_MIN)
+      ? f.rank
+      : f.createdAt || 0;
+  return list.sort((a, b) => effectiveKey(b) - effectiveKey(a) || (b.createdAt || 0) - (a.createdAt || 0) || a.id.localeCompare(b.id));
 }
 
 function sessionSortKey(p, row) {
@@ -107,18 +148,20 @@ function sessionSortKey(p, row) {
 }
 
 function folderSortKey(p, folder, members) {
-  let latest = 0;
+  let latest = -Infinity;
+  let base = Number.isFinite(folder.createdAt) ? folder.createdAt : 0;
   for (const m of members) {
     const t = m.updated || m.created || 0;
     if (t > latest) latest = t;
-  }
-  let base = Number.isFinite(folder.createdAt) ? folder.createdAt : 0;
-  for (const m of members) {
     const k = sessionSortKey(p, m);
     if (k > base) base = k;
   }
-  if (typeof folder.rank === 'number' && Number.isFinite(folder.rank)) {
-    const rankedAt = typeof folder.rankedAt === 'number' ? folder.rankedAt : 0;
+  const hasTimestampRank =
+    typeof folder.rank === 'number' &&
+    Number.isFinite(folder.rank) &&
+    (folder.rankedAt !== undefined || folder.rank >= FOLDER_TIMESTAMP_RANK_MIN);
+  if (hasTimestampRank) {
+    const rankedAt = typeof folder.rankedAt === 'number' && Number.isFinite(folder.rankedAt) ? folder.rankedAt : 0;
     if (latest > rankedAt && latest > folder.rank) return latest;
     return folder.rank;
   }
@@ -468,8 +511,64 @@ function summarize(items) {
   return { waiting, running, unread };
 }
 
+/** Keep selected (0) and busy (1) items inside the page budget, not as extra rows (matches Pi-Web). */
+function folderPage(items, baseLimit, shown, priority) {
+  const limit = baseLimit + shown;
+  if (items.length <= limit) return new Set(items);
+  const buckets = [[], [], []];
+  for (const item of items) buckets[priority(item)].push(item);
+  return new Set(buckets.flat().slice(0, limit));
+}
+
+function locateSessionTarget(data, p, id, now = Date.now()) {
+  if (!id || !data?.rows) return null;
+  const raw = data.rows.find(r => r.id === id);
+  if (!raw) return null;
+  const validProjectIds = new Set((data.projects || []).map(pr => pr.id));
+  for (const r of data.rows) validProjectIds.add(r.projectId);
+  const row = present(raw, p, validProjectIds);
+  if (row.archived) {
+    return {
+      archived: true,
+      projectId: row.projectId,
+      rowKey: 'session:archive:' + row.id,
+      unfoldKeys: p.fold['archive:' + row.projectId] ? ['archive:' + row.projectId] : [],
+    };
+  }
+  if (row.pinned) {
+    return {
+      archived: false,
+      projectId: row.projectId,
+      rowKey: 'session:pinned:' + row.id,
+      unfoldKeys: p.fold.pinned ? ['pinned'] : [],
+    };
+  }
+  if (p.listMode === 'recent') {
+    const bucket = dateBucket(row, now);
+    const rk = 'recent:' + bucket;
+    return {
+      archived: false,
+      projectId: row.projectId,
+      rowKey: 'session:recent:' + row.id,
+      unfoldKeys: p.fold[rk] ? [rk] : [],
+    };
+  }
+  const unfoldKeys = [];
+  const gk = 'group:' + row.projectId;
+  if (p.fold[gk]) unfoldKeys.push(gk);
+  const fid = row.folderId;
+  if (fid && !isFolderExpanded(p, fid)) unfoldKeys.push('folder:' + fid);
+  return {
+    archived: false,
+    projectId: row.projectId,
+    folderId: fid || null,
+    rowKey: 'session:group:' + row.id,
+    unfoldKeys,
+  };
+}
+
 function model(data, p, ui = {}, now = Date.now()) {
-  const terms = (ui.query || '').toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const terms = parseSearchTerms(ui.query);
   const filter = ui.filter || '';
   const searching = terms.length > 0 || Boolean(filter);
   const openedSet = ui.openedProjects || new Set();
@@ -720,29 +819,21 @@ function model(data, p, ui = {}, now = Date.now()) {
     entries.sort((a, b) => b.sortKey - a.sortKey || a.i - b.i);
 
     const shownMore = ui.more?.[gk] ?? 0;
-    let sessSeen = 0, folderSeen = 0, overflow = 0, revealed = 0;
-    const visibleEntries = [];
-    for (const e of entries) {
-      const inBase = searching
-        ? true
-        : e.kind === 'session'
-          ? sessSeen++ < GROUP_LIMIT
-          : folderSeen++ < FOLDER_LIMIT;
-      const flagged =
-        !inBase &&
-        (e.kind === 'session'
-          ? e.row.id === data.active || busy(e.row) || e.row.unread
-          : e.members.some(m => m.id === data.active || busy(m) || m.unread));
-      if (inBase || flagged) {
-        visibleEntries.push(e);
-      } else {
-        if (overflow < shownMore) {
-          visibleEntries.push(e);
-          revealed++;
-        }
-        overflow++;
-      }
-    }
+    const priority = row => (row.id === data.active ? 0 : busy(row) ? 1 : 2);
+    const folderEntries = entries.filter(e => e.kind === 'folder');
+    const visibleFolders = searching
+      ? new Set(folderEntries)
+      : folderPage(folderEntries, FOLDER_LIMIT, shownMore, e =>
+          e.members.reduce((best, m) => Math.min(best, priority(m)), 2)
+        );
+    let outside = 0;
+    let overflow = 0;
+    const visibleEntries = entries.filter(e => {
+      if (e.kind === 'folder') return visibleFolders.has(e);
+      if (searching || outside++ < GROUP_LIMIT) return true;
+      return e.row.id === data.active || busy(e.row) || e.row.unread || overflow++ < shownMore;
+    });
+    const revealed = Math.min(overflow, shownMore) + Math.max(0, visibleFolders.size - FOLDER_LIMIT);
 
     for (const e of visibleEntries) {
       if (e.kind === 'session') {
@@ -761,7 +852,12 @@ function model(data, p, ui = {}, now = Date.now()) {
           sortKey: e.sortKey,
         });
         if (fExpanded) {
+          const extra = ui.more?.[fk] ?? 0;
+          const memberPage = searching
+            ? new Set(e.members)
+            : folderPage(e.members, FOLDER_SESSION_LIMIT, extra, priority);
           for (const row of e.members) {
+            if (!memberPage.has(row)) continue;
             lines.push({
               type: 'session',
               key: 'session:group:' + row.id,
@@ -772,18 +868,31 @@ function model(data, p, ui = {}, now = Date.now()) {
               sortKey: sessionSortKey(p, row),
             });
           }
+          const fHidden = e.members.length - memberPage.size;
+          const fRevealed = Math.max(0, memberPage.size - FOLDER_SESSION_LIMIT);
+          if (!searching && (fHidden > 0 || fRevealed > 0)) {
+            lines.push({
+              type: 'more',
+              key: 'more:' + fk,
+              moreKey: fk,
+              inFolder: true,
+              amount: fHidden,
+              next: extra + SHOW_MORE_STEP,
+              less: fRevealed > 0,
+            });
+          }
         }
       }
     }
-    const hiddenCount = overflow - revealed;
-    if (hiddenCount > 0 || shownMore > 0) {
+    const hiddenCount = entries.length - visibleEntries.length;
+    if (!searching && (hiddenCount > 0 || revealed > 0)) {
       lines.push({
         type: 'more',
         key: 'more:' + gk,
         moreKey: gk,
         amount: hiddenCount,
-        next: Math.min(overflow, shownMore + SHOW_MORE_STEP),
-        less: shownMore > 0,
+        next: shownMore + SHOW_MORE_STEP,
+        less: revealed > 0,
       });
     }
   });
@@ -826,6 +935,7 @@ const paths = {
   dot: 'M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0',
   close: 'M18 6L6 18M6 6l12 12',
   shield: 'M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z',
+  at: 'M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0 M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94',
 };
 
 function el(tag, cls, text) {
@@ -1020,6 +1130,12 @@ function sidebar(root, css, opt) {
     ui.query = query.value;
     scroller.scrollTop = 0;
     refresh();
+  };
+  query.onkeydown = ev => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeSearch();
+    }
   };
   filter.onchange = () => {
     ui.filter = filter.value;
@@ -1409,11 +1525,13 @@ function sidebar(root, css, opt) {
   function openSessionMenu(e, row) {
     if (picked && picked.ids.size > 1 && picked.ids.has(row.id) && picked.projectId === row.projectId) {
       const ids = [...picked.ids];
-      popupFromEvent(e, [
-        ...sessionFolderEntries(row, ids).slice(1),
-        { sep: true },
-        { label: '取消多选', icon: 'back', onClick: clearPick },
-      ]);
+      const rows = ids.map(id => data.rows.find(r => r.id === id)).filter(Boolean);
+      const multiEntries = [...sessionFolderEntries(row, ids).slice(1)];
+      if (opt.mentionInChat && rows.length) {
+        multiEntries.push({ sep: true }, { label: `引用所选 ${rows.length} 个会话到当前对话`, icon: 'at', onClick: () => { opt.mentionInChat(rows); clearPick(); } });
+      }
+      multiEntries.push({ sep: true }, { label: '取消多选', icon: 'back', onClick: clearPick });
+      popupFromEvent(e, multiEntries);
       return;
     }
     const entries = [
@@ -1427,6 +1545,13 @@ function sidebar(root, css, opt) {
         },
       },
     ];
+    if (opt.mentionInChat) {
+      entries.push({
+        label: '引用到当前对话',
+        icon: 'at',
+        onClick: () => opt.mentionInChat([row]),
+      });
+    }
     if (!row.archived) {
       entries.push({
         label: row.unread ? '标为已读' : '标为未读',
@@ -1666,17 +1791,31 @@ function sidebar(root, css, opt) {
     n.append(b, acts);
     n.oncontextmenu = ev => openSessionMenu(ev, row);
 
-    if (context === 'group' && !ui.archive && p.listMode === 'project') {
-      n.draggable = true;
-      n.ondragstart = ev => {
-        const ids = picked && picked.projectId === project.id && picked.ids.has(row.id) ? [...picked.ids] : [row.id];
-        drag = { kind: 'sessions', ids, projectId: project.id };
-        ev.dataTransfer.effectAllowed = 'move';
-        ev.dataTransfer.setData('text/plain', ids.join(','));
-      };
+    const canReorder = context === 'group' && !ui.archive && p.listMode === 'project';
+    n.draggable = true;
+    n.ondragstart = ev => {
+      const useMulti = canReorder && picked && picked.projectId === project.id && picked.ids.has(row.id) && picked.ids.size > 1;
+      const dragIds = useMulti ? [...picked.ids] : [row.id];
+      const dragRows = useMulti
+        ? dragIds.map(id => {
+            const match = tree.lines.find(l => l.type === 'session' && l.row.id === id)?.row || data.rows.find(r => r.id === id);
+            return match ? { id: match.id, title: match.title } : { id, title: id };
+          })
+        : [{ id: row.id, title: row.title }];
+      drag = { kind: 'sessions', ids: dragIds, rows: dragRows, projectId: project?.id || row.projectId, canReorder };
+      ev.dataTransfer.effectAllowed = canReorder ? 'copyMove' : 'copy';
+      ev.dataTransfer.setData('application/x-asm-session', JSON.stringify(dragRows));
+      ev.dataTransfer.setData('text/plain', dragRows.map(r => `[${r.title}](conversation://${r.id})`).join(' '));
+      opt.onSessionDragStart?.(dragRows);
+    };
+    n.ondragend = () => {
+      drag = null;
+      opt.onSessionDragEnd?.();
+    };
+    if (canReorder) {
       n.ondragover = ev => {
         if (!drag) return;
-        if (drag.kind === 'sessions' && drag.ids.includes(row.id)) return;
+        if (drag.kind === 'sessions' && (!drag.canReorder || drag.ids.includes(row.id))) return;
         if (drag.kind === 'folder' && (drag.projectId !== project.id || folderId)) return;
         if (drag.kind === 'project') return;
         ev.preventDefault();
@@ -1687,11 +1826,9 @@ function sidebar(root, css, opt) {
       n.ondragleave = ev => {
         if (!n.contains(ev.relatedTarget)) clearDropClasses(n);
       };
-      n.ondragend = () => {
-        drag = null;
-      };
       n.ondrop = ev => {
         if (!drag || drag.kind === 'project') return;
+        if (drag.kind === 'sessions' && !drag.canReorder) return;
         ev.preventDefault();
         const after = n.classList.contains('drop-after');
         clearDropClasses(n);
@@ -1704,6 +1841,7 @@ function sidebar(root, css, opt) {
           if (ranks) apply({ kind: 'move-folder', folderId: drag.folderId, rank: ranks[0] });
         }
         drag = null;
+        opt.onSessionDragEnd?.();
       };
     }
     return n;
@@ -1728,6 +1866,7 @@ function sidebar(root, css, opt) {
         tip('清除筛选后可折叠');
         return;
       }
+      if (expanded) delete ui.more['folder:' + folder.id];
       apply({ kind: 'fold', key: 'folder:' + folder.id, defaultClosed: true });
     };
     // Exact Pi-Web look: chevron + folder name + dim count right next to name (no folder icon!)
@@ -1756,6 +1895,7 @@ function sidebar(root, css, opt) {
     };
     n.ondragover = ev => {
       if (!drag || drag.kind === 'project') return;
+      if (drag.kind === 'sessions' && !drag.canReorder) return;
       if (drag.kind === 'folder' && (drag.folderId === folder.id || drag.projectId !== project.id)) return;
       ev.preventDefault();
       if (drag.kind === 'sessions') {
@@ -1775,6 +1915,7 @@ function sidebar(root, css, opt) {
     };
     n.ondrop = ev => {
       if (!drag || drag.kind === 'project') return;
+      if (drag.kind === 'sessions' && !drag.canReorder) return;
       ev.preventDefault();
       const after = n.classList.contains('drop-after');
       clearDropClasses(n);
@@ -1786,6 +1927,7 @@ function sidebar(root, css, opt) {
         if (ranks) apply({ kind: 'move-folder', folderId: drag.folderId, rank: ranks[0] });
       }
       drag = null;
+      opt.onSessionDragEnd?.();
     };
     return n;
   }
@@ -1814,6 +1956,7 @@ function sidebar(root, css, opt) {
         return;
       }
       delete ui.more['group:' + project.id];
+      for (const f of projectFolders(p, project.id, true)) delete ui.more['folder:' + f.id];
       if (ev.altKey) {
         apply({ kind: 'set-all-groups', projectIds: tree.projects.map(pr => pr.id), closed: expanded });
       } else {
@@ -1852,7 +1995,7 @@ function sidebar(root, css, opt) {
         const after = ev.clientY > n.getBoundingClientRect().top + 14;
         n.classList.toggle('drop-before', !after);
         n.classList.toggle('drop-after', after);
-      } else if (drag.kind === 'sessions') {
+      } else if (drag.kind === 'sessions' && drag.canReorder) {
         ev.preventDefault();
         clearDropClasses(n);
         n.classList.add('drop-into');
@@ -1866,6 +2009,7 @@ function sidebar(root, css, opt) {
     };
     n.ondrop = ev => {
       if (!drag) return;
+      if (drag.kind === 'sessions' && !drag.canReorder) return;
       ev.preventDefault();
       const after = n.classList.contains('drop-after');
       clearDropClasses(n);
@@ -1876,6 +2020,7 @@ function sidebar(root, css, opt) {
         clearPick();
       }
       drag = null;
+      opt.onSessionDragEnd?.();
     };
     return n;
   }
@@ -1953,7 +2098,7 @@ function sidebar(root, css, opt) {
         return n;
       }
       case 'more': {
-        const n = el('div', 'more');
+        const n = el('div', 'more' + (l.inFolder ? ' in-folder' : ''));
         if (l.amount > 0) {
           n.append(
             btn(`显示更多 · ${l.amount}`, () => {
@@ -2042,7 +2187,16 @@ function sidebar(root, css, opt) {
   function reveal() {
     if (!data.active) return;
     const item = tree.lines.find(l => l.type === 'session' && l.row.id === data.active);
-    if (item) revealKey(item.key);
+    if (item) {
+      revealKey(item.key);
+      return;
+    }
+    if (ui.query || ui.filter || ui.archive) return;
+    const loc = locateSessionTarget(data, p, data.active);
+    if (!loc || loc.archived || !loc.unfoldKeys.length) return;
+    Promise.all(loc.unfoldKeys.map(k => apply({ kind: 'set-fold', key: k, closed: false }))).then(() => {
+      if (!disposed) revealKey(loc.rowKey);
+    });
   }
 
   async function locate() {
@@ -2054,18 +2208,20 @@ function sidebar(root, css, opt) {
     ui.archive = false;
     controlsSig = '';
     refresh();
-    const row = data.rows.find(r => r.id === data.active);
-    if (!row) {
+    const loc = locateSessionTarget(data, p, data.active);
+    if (!loc) {
       tip('当前会话尚未进入列表');
       return;
     }
-    if (p.listMode === 'project') {
-      const fid = folderOfSession(p, row.id);
-      const pid = (fid && p.folders[fid]?.projectId) || p.projectOf?.[row.id] || row.projectId;
-      await apply({ kind: 'set-fold', key: 'group:' + pid, closed: false });
-      if (fid) await apply({ kind: 'set-fold', key: 'folder:' + fid, closed: false });
+    if (loc.archived) {
+      archiveMode(true, loc.projectId);
+      revealKey(loc.rowKey);
+      return;
     }
-    reveal();
+    for (const k of loc.unfoldKeys) {
+      await apply({ kind: 'set-fold', key: k, closed: false });
+    }
+    revealKey(loc.rowKey);
   }
 
   let recording = '';
@@ -2127,6 +2283,9 @@ function sidebar(root, css, opt) {
   return {
     dispose,
     reveal,
+    notify(msg) {
+      if (!disposed && msg) tip(msg);
+    },
     setArmorState(enabled) {
       const next = typeof enabled === 'boolean' ? enabled : null;
       if (armorState === next) return;
@@ -2314,4 +2473,4 @@ function demo(css) {
   load();
 }
 
-demo(":host{display:block;position:absolute;inset:0;z-index:6;min-width:0;isolation:isolate;--panel:var(--asm-bg,#111114);--text:#e6e7eb;--muted:#9da0ac;--dim:#767a88;--line:#ffffff12;--hover:#ffffff0e;--on:#93baff18;--picked:#93baff24;--accent:#8ab4f8;--card:#222328;--warn:#f3b858;--red:#f38989;color-scheme:dark}\n:host([light]){color-scheme:light;--panel:var(--asm-bg,#f7f8fa);--text:#1f2329;--muted:#555e6d;--dim:#757e8e;--line:#17233114;--hover:#1723310a;--on:#2468e514;--picked:#2468e522;--accent:#2764c8;--card:#ffffff;--warn:#ad6800;--red:#be4242}\n*{box-sizing:border-box}\n[hidden]{display:none !important}\nbutton,input,select{font:inherit;color:inherit;border:0;background:none;outline:none;min-width:0}\nbutton,select{cursor:pointer}\nbutton{border-radius:6px;padding:0 6px}\nbutton:hover,select:hover{background:var(--hover);color:var(--text)}\nbutton:focus-visible,input:focus-visible,select:focus-visible{outline:1.5px solid var(--accent);outline-offset:-1.5px}\nbutton:disabled{opacity:.4;cursor:default;pointer-events:none}\nsvg{width:14px;height:14px;flex:none;pointer-events:none}\n.asm{position:absolute;inset:0;display:flex;flex-direction:column;background:var(--panel);color:var(--text);font:12px/1.4 'Segoe UI','Microsoft Yahei UI',sans-serif;user-select:none;overflow:hidden}\n.toolbar,.bar,.group,.folder,.line,.more,.empty-group,.section,.foot-item,.ico,.tag,.actions,.hint,.choice,.inline-edit{display:flex;align-items:center}\n.ico{justify-content:center;flex:none;width:24px;height:24px;padding:0;color:var(--dim);border-radius:6px}\n.ico:hover{color:var(--text);background:var(--hover)}\n.ico.on{background:var(--hover);color:var(--text)}\n.armor-pill{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:500;flex:none;color:var(--muted);border:1px solid var(--line);background:var(--hover);white-space:nowrap}\n.armor-pill:hover{color:var(--text);border-color:var(--muted)}\n.armor-pill svg{width:12px;height:12px}\n.armor-pill.armor-on{color:var(--warn);border-color:#f3b85866;background:#f3b8581f}\n.armor-pill.armor-on:hover{color:var(--warn);background:#f3b85830}\n.toolbar{gap:2px;padding:2px 6px 4px;height:30px;flex:none;border-bottom:1px solid var(--line)}\n.toolbar-label{flex:1;padding-left:6px;font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.bar{margin:6px 8px 4px;color:var(--muted);background:var(--hover);border:1px solid var(--line);border-radius:7px;padding:0 4px 0 8px;gap:4px;flex:none}\n.bar input{flex:1;height:26px;color:var(--text);outline:0}\n.bar:focus-within{border-color:var(--accent)}\n.bar input::placeholder{color:var(--dim)}\n.bar select{font-size:11px;max-width:60px;height:20px;border-radius:4px;color:var(--muted)}\n.bar select option{background:var(--card);color:var(--text)}\n.sel-bar{margin:2px 8px 4px;padding:4px 8px;border-radius:6px;background:var(--picked);display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--text);flex:none}\n.sel-bar button{font-size:11px;color:var(--accent);padding:2px 6px}\n.scroll{flex:1;overflow-y:auto;position:relative;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent;padding-top:4px;padding-bottom:10px}\n.spacer{position:relative}\n.cell{position:absolute;left:6px;right:6px}\n.group,.folder,.line,.section,.empty-group,.foot-item{height:28px;border-radius:7px;position:relative;gap:2px}\n.group,.section{color:var(--muted);font-weight:600}\n.section{font-size:11px;letter-spacing:.04em}\n.group.current .choice,.group:hover .choice,.section:hover .choice{color:var(--text)}\n.group:hover,.folder:hover,.line:hover,.line:focus-within,.section:hover,.foot-item:hover{background:var(--hover)}\n.folder .choice{padding-left:16px;gap:4px;color:var(--muted);font-weight:500}\n.folder:hover .choice{color:var(--text)}\n.folder .f-count{color:var(--dim);font-size:11px;font-weight:400;margin-left:2px;flex:none;font-variant-numeric:tabular-nums}\n.folder .choice svg.chev,.group .choice svg.chev,.section .choice svg.chev{width:12px;height:12px;color:var(--dim)}\n.group:hover .choice svg.chev,.folder:hover .choice svg.chev,.section:hover .choice svg.chev{color:var(--muted)}\n.line.current{background:var(--on)}\n.line.current:before{content:'';position:absolute;left:0;top:7px;bottom:7px;width:3px;border-radius:3px;background:var(--accent)}\n.line.picked{background:var(--picked);box-shadow:inset 0 0 0 1px var(--accent)}\n.choice{height:100%;flex:1;text-align:left;gap:5px;overflow:hidden;padding:0 6px 0 20px;width:0}\n.line.in-folder .choice{padding-left:34px}\n.group .choice,.section .choice{padding-left:5px;gap:4px}\n.foot-item .choice{padding-left:5px;gap:6px;color:var(--dim);font-weight:400}\n.foot-item:hover .choice{color:var(--text)}\n.foot-item .choice svg{width:13px;height:13px;color:var(--dim)}\n.foot-item:hover .choice svg{color:var(--muted)}\n.foot-item .arrow{margin-left:auto;width:12px;height:12px;color:var(--dim)}\n.choice:hover{background:none}\n.name,.meta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.name{flex:auto;min-width:0}\n.folder .name{flex:0 1 auto}\n.meta{font-size:11px;color:var(--dim);max-width:38%;font-weight:400;flex-shrink:0;font-variant-numeric:tabular-nums}\n.current .name{font-weight:500}\n.pin-mark{width:10px;height:10px;color:var(--dim);flex:none;margin-left:3px}\n.actions{display:none;padding-right:2px;gap:1px;flex:none}\n.line:is(:hover,:focus-within) .actions,.group:is(:hover,:focus-within) .actions,.folder:is(:hover,:focus-within) .actions{display:flex}\n.line:is(:hover,:focus-within) .meta:not(.keep-running),.folder:is(:hover,:focus-within) .summary,.group:is(:hover,:focus-within) .summary{display:none}\n.summary{display:flex;align-items:center;gap:4px;padding-right:4px;flex:none}\n.tag{display:inline-flex;align-items:center;margin:0 2px;gap:3px;font-size:10px;font-weight:500}\n.tag:before{content:'';background:currentColor;border-radius:100%;width:6px;height:6px}\n.unread{color:var(--accent)}\n.waiting{color:var(--warn)}\n.error{color:var(--red)}\n.unknown{color:var(--dim)}\n.unknown:before{content:'?';font-size:11px;background:none;line-height:6px}\n.running{color:var(--accent)}\n.running:before{width:10px;height:10px;background:none;border:1.5px solid currentColor;border-right-color:transparent;animation:spin 1.1s linear infinite}\n@keyframes spin{to{transform:rotate(360deg)}}\n@media(prefers-reduced-motion:reduce){.running:before{animation:none}}\n.more{height:24px;color:var(--dim);font-size:11px;padding-left:20px;gap:6px}\n.more button{height:22px;padding:0 4px;color:var(--dim)}\n.more button:hover{color:var(--text)}\n.empty-group{padding:0 6px 0 20px;color:var(--dim);font-size:11px;gap:6px}\n.empty-group .empty-acts{margin-left:auto;display:flex;gap:2px}\n.empty-group button{height:22px;padding:0 6px;font-size:11px;color:var(--muted)}\n.empty-group button:hover{color:var(--text)}\n.inline-edit{flex:1;padding:0 4px 0 16px;gap:3px}\n.group .inline-edit{padding-left:20px}\n.line.in-folder .inline-edit{padding-left:34px}\n.inline-edit input{flex:1;height:22px;padding:0 6px;border:1px solid var(--accent);border-radius:5px;background:var(--panel);color:var(--text);font-size:12px}\n.menu{position:absolute;z-index:20;width:min(216px,94%);padding:4px;border:1px solid var(--line);border-radius:10px;background:var(--card);box-shadow:0 8px 28px #0006;max-height:88%;overflow:auto}\n.menu button{display:flex;flex-direction:column;align-items:flex-start;text-align:left;padding:6px 9px;width:100%;border-radius:6px;gap:1px;color:var(--text)}\n.menu button .m-row{display:flex;align-items:center;gap:7px;width:100%}\n.menu button .m-note{font-size:10.5px;color:var(--dim);padding-left:21px}\n.menu button.danger{color:var(--red)}\n.menu hr{border:0;border-top:1px solid var(--line);margin:4px 2px}\n.menu-head{padding:4px 9px 2px;font-size:10.5px;color:var(--dim);font-weight:600}\n.hint{position:absolute;left:8px;right:8px;bottom:10px;z-index:15;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--card);box-shadow:0 4px 22px #0005;border:1px solid var(--line);border-radius:8px;font-size:12px}\n.hint button{color:var(--accent);white-space:nowrap;font-weight:600}\n.empty{color:var(--muted);text-align:center;padding:32px 10px}\n.drop-before::after,.drop-after::after{content:'';position:absolute;left:16px;right:6px;height:2px;background:var(--accent);pointer-events:none;border-radius:2px;z-index:5}\n.drop-before::after{top:-1px}\n.drop-after::after{bottom:-1px}\n.drop-before::before,.drop-after::before{content:'';position:absolute;left:13px;width:6px;height:6px;border-radius:50%;background:var(--accent);pointer-events:none;z-index:6}\n.drop-before::before{top:-3px}\n.drop-after::before{bottom:-3px}\n.drop-into{background:var(--on) !important;box-shadow:inset 0 0 0 1.5px var(--accent)}\n.grow{flex:1;font-weight:600;padding-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n")})()</script></body></html>
+demo(":host{display:block;position:absolute;inset:0;z-index:6;min-width:0;isolation:isolate;--panel:var(--asm-bg,#111114);--text:#e6e7eb;--muted:#9da0ac;--dim:#767a88;--line:#ffffff12;--hover:#ffffff0e;--on:#93baff18;--picked:#93baff24;--accent:#8ab4f8;--card:#222328;--warn:#f3b858;--red:#f38989;color-scheme:dark}\n:host([light]){color-scheme:light;--panel:var(--asm-bg,#f7f8fa);--text:#1f2329;--muted:#555e6d;--dim:#757e8e;--line:#17233114;--hover:#1723310a;--on:#2468e514;--picked:#2468e522;--accent:#2764c8;--card:#ffffff;--warn:#ad6800;--red:#be4242}\n*{box-sizing:border-box}\n[hidden]{display:none !important}\nbutton,input,select{font:inherit;color:inherit;border:0;background:none;outline:none;min-width:0}\nbutton,select{cursor:pointer}\nbutton{border-radius:6px;padding:0 6px}\nbutton:hover,select:hover{background:var(--hover);color:var(--text)}\nbutton:focus-visible,input:focus-visible,select:focus-visible{outline:1.5px solid var(--accent);outline-offset:-1.5px}\nbutton:disabled{opacity:.4;cursor:default;pointer-events:none}\nsvg{width:14px;height:14px;flex:none;pointer-events:none}\n.asm{position:absolute;inset:0;display:flex;flex-direction:column;background:var(--panel);color:var(--text);font:12px/1.4 'Segoe UI','Microsoft Yahei UI',sans-serif;user-select:none;overflow:hidden}\n.toolbar,.bar,.group,.folder,.line,.more,.empty-group,.section,.foot-item,.ico,.tag,.actions,.hint,.choice,.inline-edit{display:flex;align-items:center}\n.ico{justify-content:center;flex:none;width:24px;height:24px;padding:0;color:var(--dim);border-radius:6px}\n.ico:hover{color:var(--text);background:var(--hover)}\n.ico.on{background:var(--hover);color:var(--text)}\n.armor-pill{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:500;flex:none;color:var(--muted);border:1px solid var(--line);background:var(--hover);white-space:nowrap}\n.armor-pill:hover{color:var(--text);border-color:var(--muted)}\n.armor-pill svg{width:12px;height:12px}\n.armor-pill.armor-on{color:var(--warn);border-color:#f3b85866;background:#f3b8581f}\n.armor-pill.armor-on:hover{color:var(--warn);background:#f3b85830}\n.toolbar{gap:2px;padding:2px 6px 4px;height:30px;flex:none;border-bottom:1px solid var(--line)}\n.toolbar-label{flex:1;padding-left:6px;font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.bar{margin:6px 8px 4px;color:var(--muted);background:var(--hover);border:1px solid var(--line);border-radius:7px;padding:0 4px 0 8px;gap:4px;flex:none}\n.bar input{flex:1;height:26px;color:var(--text);outline:0}\n.bar:focus-within{border-color:var(--accent)}\n.bar input::placeholder{color:var(--dim)}\n.bar select{font-size:11px;max-width:60px;height:20px;border-radius:4px;color:var(--muted)}\n.bar select option{background:var(--card);color:var(--text)}\n.sel-bar{margin:2px 8px 4px;padding:4px 8px;border-radius:6px;background:var(--picked);display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--text);flex:none}\n.sel-bar button{font-size:11px;color:var(--accent);padding:2px 6px}\n.scroll{flex:1;overflow-y:auto;position:relative;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent;padding-top:4px;padding-bottom:10px}\n.spacer{position:relative}\n.cell{position:absolute;left:6px;right:6px}\n.group,.folder,.line,.section,.empty-group,.foot-item{height:28px;border-radius:7px;position:relative;gap:2px}\n.group,.section{color:var(--muted);font-weight:600}\n.section{font-size:11px;letter-spacing:.04em}\n.group.current .choice,.group:hover .choice,.section:hover .choice{color:var(--text)}\n.group:hover,.folder:hover,.line:hover,.line:focus-within,.section:hover,.foot-item:hover{background:var(--hover)}\n.folder .choice{padding-left:16px;gap:4px;color:var(--muted);font-weight:500}\n.folder:hover .choice{color:var(--text)}\n.folder .f-count{color:var(--dim);font-size:11px;font-weight:400;margin-left:2px;flex:none;font-variant-numeric:tabular-nums}\n.folder .choice svg.chev,.group .choice svg.chev,.section .choice svg.chev{width:12px;height:12px;color:var(--dim)}\n.group:hover .choice svg.chev,.folder:hover .choice svg.chev,.section:hover .choice svg.chev{color:var(--muted)}\n.line.current{background:var(--on)}\n.line.current:before{content:'';position:absolute;left:0;top:7px;bottom:7px;width:3px;border-radius:3px;background:var(--accent)}\n.line.picked{background:var(--picked);box-shadow:inset 0 0 0 1px var(--accent)}\n.choice{height:100%;flex:1;text-align:left;gap:5px;overflow:hidden;padding:0 6px 0 20px;width:0}\n.line.in-folder .choice{padding-left:34px}\n.group .choice,.section .choice{padding-left:5px;gap:4px}\n.foot-item .choice{padding-left:5px;gap:6px;color:var(--dim);font-weight:400}\n.foot-item:hover .choice{color:var(--text)}\n.foot-item .choice svg{width:13px;height:13px;color:var(--dim)}\n.foot-item:hover .choice svg{color:var(--muted)}\n.foot-item .arrow{margin-left:auto;width:12px;height:12px;color:var(--dim)}\n.choice:hover{background:none}\n.name,.meta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.name{flex:auto;min-width:0}\n.folder .name{flex:0 1 auto}\n.meta{font-size:11px;color:var(--dim);max-width:38%;font-weight:400;flex-shrink:0;font-variant-numeric:tabular-nums}\n.current .name{font-weight:500}\n.pin-mark{width:10px;height:10px;color:var(--dim);flex:none;margin-left:3px}\n.actions{display:none;padding-right:2px;gap:1px;flex:none}\n.line:is(:hover,:focus-within) .actions,.group:is(:hover,:focus-within) .actions,.folder:is(:hover,:focus-within) .actions{display:flex}\n.line:is(:hover,:focus-within) .meta:not(.keep-running),.folder:is(:hover,:focus-within) .summary,.group:is(:hover,:focus-within) .summary{display:none}\n.summary{display:flex;align-items:center;gap:4px;padding-right:4px;flex:none}\n.tag{position:relative;display:inline-flex;align-items:center;margin:0 2px;gap:3px;font-size:10px;font-weight:500}\n.tag:before{content:'';background:currentColor;border-radius:100%;width:6px;height:6px}\n/* Pi-Web #2198: unread dot breathes three times and rests; awaiting-input breathes until answered. */\n.tag.unread:after,.tag.waiting:after{content:'';position:absolute;left:-3px;top:50%;width:12px;height:12px;margin-top:-6px;border:1.4px solid currentColor;border-radius:50%;opacity:0;pointer-events:none}\n.tag.unread:after{animation:status-pulse 1.6s ease-in-out 3}\n.tag.waiting:after{animation:status-pulse 1.6s ease-in-out infinite}\n.unread{color:var(--accent)}\n.waiting{color:var(--warn)}\n.error{color:var(--red)}\n.unknown{color:var(--dim)}\n.unknown:before{content:'?';font-size:11px;background:none;line-height:6px}\n.running{color:var(--accent)}\n.running:before{width:10px;height:10px;background:none;border:1.5px solid currentColor;border-right-color:transparent;animation:spin 1.1s linear infinite}\n@keyframes spin{to{transform:rotate(360deg)}}\n@keyframes status-pulse{0%{transform:scale(.6);opacity:.65}70%{transform:scale(1.25);opacity:0}100%{transform:scale(1.25);opacity:0}}\n@media(prefers-reduced-motion:reduce){.running:before,.tag.unread:after,.tag.waiting:after{animation:none}}\n.more{height:24px;color:var(--dim);font-size:11px;padding-left:20px;gap:6px}\n.more.in-folder{padding-left:34px}\n.more button{height:22px;padding:0 4px;color:var(--dim)}\n.more button:hover{color:var(--text)}\n.empty-group{padding:0 6px 0 20px;color:var(--dim);font-size:11px;gap:6px}\n.empty-group .empty-acts{margin-left:auto;display:flex;gap:2px}\n.empty-group button{height:22px;padding:0 6px;font-size:11px;color:var(--muted)}\n.empty-group button:hover{color:var(--text)}\n.inline-edit{flex:1;padding:0 4px 0 16px;gap:3px}\n.group .inline-edit{padding-left:20px}\n.line.in-folder .inline-edit{padding-left:34px}\n.inline-edit input{flex:1;height:22px;padding:0 6px;border:1px solid var(--accent);border-radius:5px;background:var(--panel);color:var(--text);font-size:12px}\n.menu{position:absolute;z-index:20;width:min(216px,94%);padding:4px;border:1px solid var(--line);border-radius:10px;background:var(--card);box-shadow:0 8px 28px #0006;max-height:88%;overflow:auto}\n.menu button{display:flex;flex-direction:column;align-items:flex-start;text-align:left;padding:6px 9px;width:100%;border-radius:6px;gap:1px;color:var(--text)}\n.menu button .m-row{display:flex;align-items:center;gap:7px;width:100%}\n.menu button .m-note{font-size:10.5px;color:var(--dim);padding-left:21px}\n.menu button.danger{color:var(--red)}\n.menu hr{border:0;border-top:1px solid var(--line);margin:4px 2px}\n.menu-head{padding:4px 9px 2px;font-size:10.5px;color:var(--dim);font-weight:600}\n.hint{position:absolute;left:8px;right:8px;bottom:10px;z-index:15;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--card);box-shadow:0 4px 22px #0005;border:1px solid var(--line);border-radius:8px;font-size:12px}\n.hint button{color:var(--accent);white-space:nowrap;font-weight:600}\n.empty{color:var(--muted);text-align:center;padding:32px 10px}\n.drop-before::after,.drop-after::after{content:'';position:absolute;left:16px;right:6px;height:2px;background:var(--accent);pointer-events:none;border-radius:2px;z-index:5}\n.drop-before::after{top:-1px}\n.drop-after::after{bottom:-1px}\n.drop-before::before,.drop-after::before{content:'';position:absolute;left:13px;width:6px;height:6px;border-radius:50%;background:var(--accent);pointer-events:none;z-index:6}\n.drop-before::before{top:-3px}\n.drop-after::before{bottom:-3px}\n.drop-into{background:var(--on) !important;box-shadow:inset 0 0 0 1.5px var(--accent)}\n.grow{flex:1;font-weight:600;padding-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n")})()</script></body></html>

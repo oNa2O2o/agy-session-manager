@@ -234,6 +234,134 @@ export function hostContext(mounted = null) {
   return { list, store, router, data, route, groupCount: groups.length, ...hooks };
 }
 
+export function resolveComposerTarget(store, point = null) {
+  const boxes = [...document.querySelectorAll('[data-testid="agent-input-box"]')].filter(el => {
+    const r = el.getBoundingClientRect();
+    return r.width > 40 && r.height > 20;
+  });
+  if (!boxes.length) return null;
+
+  const boxToTarget = box => {
+    let f = currentFiber(box);
+    let cascadeId = null;
+    for (let i = 0; f && i < 48; f = f.return, i++) {
+      const p = f.memoizedProps || {};
+      if (typeof p.conversationId === 'string' && p.conversationId) {
+        cascadeId = p.conversationId;
+        break;
+      }
+      if (typeof p.cascadeId === 'string' && p.cascadeId) {
+        cascadeId = p.cascadeId;
+        break;
+      }
+    }
+    if (!cascadeId && location.pathname.startsWith('/c/')) {
+      cascadeId = location.pathname.split('/')[2] || null;
+    }
+    if (!cascadeId && store) {
+      const st = store.getState();
+      const drafts = st?.sidePanelV2?.draftCascadeIds || st?.sidePanel?.draftCascadeIds;
+      const pid = new URLSearchParams(location.search).get('project') || '__home__';
+      cascadeId = drafts?.[pid] || drafts?.__home__ || null;
+    }
+    const pane = box.closest('[data-pane-id]') || box.parentElement;
+    const editorEl = box.querySelector('[data-lexical-editor="true"], [contenteditable="true"], textarea');
+    return { box, pane, editorEl, cascadeId };
+  };
+
+  if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+    const hit = document.elementFromPoint(point.x, point.y);
+    if (hit) {
+      for (const box of boxes) {
+        const pane = box.closest('[data-pane-id]') || box;
+        if (box.contains(hit) || (pane && pane.contains(hit))) return boxToTarget(box);
+      }
+    }
+    for (const box of boxes) {
+      const pane = box.closest('[data-pane-id]') || box;
+      const r = pane.getBoundingClientRect();
+      if (point.x >= r.left && point.x <= r.right && point.y >= r.top && point.y <= r.bottom) {
+        return boxToTarget(box);
+      }
+    }
+    return null;
+  }
+
+  return boxToTarget(boxes[0]);
+}
+
+export function setChatDragHighlight(store, cascadeId) {
+  if (typeof store?.dispatch !== 'function') return;
+  try {
+    if (!store.getState()?.layout || !Object.hasOwn(store.getState().layout, 'dragOverChatCascadeId')) return;
+    store.dispatch({ type: 'layout/setDragOverChatCascadeId', payload: cascadeId || null });
+  } catch {}
+}
+
+export function insertTextIntoEditor(editorEl, text) {
+  if (!editorEl || !text) return false;
+  try {
+    editorEl.focus({ preventScroll: true });
+    if (editorEl.tagName === 'TEXTAREA' || editorEl.tagName === 'INPUT') {
+      const start = editorEl.selectionStart ?? editorEl.value.length;
+      const end = editorEl.selectionEnd ?? editorEl.value.length;
+      editorEl.setRangeText(text, start, end, 'end');
+      editorEl.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    }
+    const sel = window.getSelection();
+    if (sel && (!sel.rangeCount || !editorEl.contains(sel.anchorNode))) {
+      const range = document.createRange();
+      range.selectNodeContents(editorEl);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    if (typeof document.execCommand === 'function' && document.execCommand('insertText', false, text)) {
+      return true;
+    }
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    editorEl.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function dispatchChatConversationMention(store, target, item) {
+  if (!item?.id) return false;
+  const st = store?.getState?.();
+  const canUseReduxDrop =
+    Boolean(target?.cascadeId) &&
+    typeof store?.dispatch === 'function' &&
+    Boolean(st?.layout && Object.hasOwn(st.layout, 'pendingChatDrop'));
+  if (canUseReduxDrop) {
+    try {
+      const summary = st.trajectorySummaries?.summaries?.[item.id];
+      const title = String(item.title || summary?.annotations?.title || summary?.summary || '未命名会话').trim();
+      const source = summary?.source === 2 || summary?.source === 'CORTEX_TRAJECTORY_SOURCE_CLI' ? 'cli' : '';
+      store.dispatch({
+        type: 'layout/setPendingChatDrop',
+        payload: {
+          cascadeId: target.cascadeId,
+          payload: {
+            type: 'conversation',
+            conversationId: item.id,
+            title,
+            lastModifiedTime: summary?.lastModifiedTime,
+            source,
+          },
+        },
+      });
+      target.editorEl?.focus?.({ preventScroll: true });
+      return true;
+    } catch {}
+  }
+  const label = String(item.title || item.id).replace(/[\[\]]/g, '');
+  return insertTextIntoEditor(target?.editorEl, `[${label}](conversation://${item.id}) `);
+}
+
 export function describeHost(h) {
   const d = h.data;
   return {

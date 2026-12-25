@@ -1,4 +1,10 @@
-import { hostContext, describeHost } from './adapter.mjs';
+import {
+  hostContext,
+  describeHost,
+  resolveComposerTarget,
+  setChatDragHighlight,
+  dispatchChatConversationMention,
+} from './adapter.mjs';
 import { sidebar } from './view.mjs';
 import { decode } from './model.mjs';
 
@@ -242,12 +248,107 @@ export function runtime(command, css) {
     } catch {}
   };
 
+  const onVisibilityChange = () => {
+    if (!document.hidden && !closed) schedule();
+  };
+
+  // Dragging any sidebar session onto the Antigravity chat composer inserts a native @conversation mention chip.
+  let activeSessionDrag = null;
+  let dragOverCascadeId = null;
+  const clearChatHighlight = () => {
+    if (dragOverCascadeId !== null) {
+      setChatDragHighlight(start.store, null);
+      dragOverCascadeId = null;
+    }
+  };
+
+  const mentionInChat = (rows, point = null) => {
+    if (smoke || closed || !Array.isArray(rows) || !rows.length) return false;
+    const target = resolveComposerTarget(start.store, point);
+    if (!target) {
+      view?.notify('未找到当前对话输入框');
+      return false;
+    }
+    const items = rows.filter(r => r?.id && (!target.cascadeId || r.id !== target.cascadeId));
+    if (!items.length) {
+      view?.notify('当前就在该会话中，无需重复引用');
+      return false;
+    }
+    let okCount = 0;
+    items.forEach((item, idx) => {
+      const fire = () => {
+        if (closed) return;
+        dispatchChatConversationMention(start.store, target, item);
+      };
+      if (idx === 0) {
+        if (dispatchChatConversationMention(start.store, target, item)) okCount++;
+      } else {
+        okCount++;
+        setTimeout(fire, idx * 70);
+      }
+    });
+    if (okCount > 0) {
+      const label = items.length === 1 ? `已引用会话「${items[0].title.slice(0, 22)}」` : `已引用 ${items.length} 个会话到对话`;
+      view?.notify(label);
+      return true;
+    }
+    view?.notify('引用失败，请先点击对话输入框');
+    return false;
+  };
+
+  const onDocDragOver = ev => {
+    if (!activeSessionDrag || smoke || closed) return;
+    if (node.contains(ev.target)) {
+      clearChatHighlight();
+      return;
+    }
+    const target = resolveComposerTarget(start.store, { x: ev.clientX, y: ev.clientY });
+    if (!target) {
+      clearChatHighlight();
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+    if (target.cascadeId && target.cascadeId !== dragOverCascadeId) {
+      setChatDragHighlight(start.store, target.cascadeId);
+      dragOverCascadeId = target.cascadeId;
+    }
+  };
+
+  const onDocDrop = ev => {
+    if (!activeSessionDrag || smoke || closed) return;
+    if (node.contains(ev.target)) {
+      clearChatHighlight();
+      return;
+    }
+    const rows = activeSessionDrag;
+    const target = resolveComposerTarget(start.store, { x: ev.clientX, y: ev.clientY });
+    clearChatHighlight();
+    activeSessionDrag = null;
+    if (!target) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    mentionInChat(rows, { x: ev.clientX, y: ev.clientY });
+  };
+
+  const onDocDragEnd = () => {
+    clearChatHighlight();
+    activeSessionDrag = null;
+  };
+
   const exit = () => {
     if (closed) return;
     closed = true;
     clearInterval(timer);
     clearTimeout(queued);
+    clearChatHighlight();
+    activeSessionDrag = null;
     document.removeEventListener('click', interceptTopNew, true);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    document.removeEventListener('dragover', onDocDragOver, true);
+    document.removeEventListener('drop', onDocDrop, true);
+    document.removeEventListener('dragend', onDocDragEnd, true);
     if (insertGuardInstalled) {
       if (Node.prototype.insertBefore !== origInsertBefore) Node.prototype.insertBefore = origInsertBefore;
       if (Element.prototype.remove !== origElemRemove) Element.prototype.remove = origElemRemove;
@@ -358,6 +459,18 @@ export function runtime(command, css) {
       open,
       newInProject,
       newInFolder,
+      mentionInChat: smoke ? null : rows => mentionInChat(rows, null),
+      onSessionDragStart: smoke
+        ? null
+        : rows => {
+            activeSessionDrag = rows;
+          },
+      onSessionDragEnd: smoke
+        ? null
+        : () => {
+            clearChatHighlight();
+            activeSessionDrag = null;
+          },
       toggleArmor: smoke ? null : toggleArmor,
       projectActions: start.createProjectItems,
     });
@@ -389,6 +502,10 @@ export function runtime(command, css) {
     }
     installInsertGuard();
     document.addEventListener('click', interceptTopNew, true);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('dragover', onDocDragOver, true);
+    document.addEventListener('drop', onDocDrop, true);
+    document.addEventListener('dragend', onDocDragEnd, true);
     window[slot] = { exit, node };
     window.addEventListener('pagehide', exit, { once: true });
     timer = setInterval(sync, 1800);
